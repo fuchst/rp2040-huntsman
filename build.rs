@@ -12,8 +12,14 @@ fn main() {
         .unwrap()
         .write_all(include_bytes!("memory.x"))
         .unwrap();
+    File::create(out.join("link-ram.x"))
+        .unwrap()
+        .write_all(include_bytes!("link-ram.x"))
+        .unwrap();
 
     println!("cargo:rustc-link-search={}", out.display());
+    println!("cargo:rustc-link-arg=-Tlink-ram.x");
     println!("cargo:rerun-if-changed=memory.x");
+    println!("cargo:rerun-if-changed=link-ram.x");
     println!("cargo:rerun-if-changed=build.rs");
 }

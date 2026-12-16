@@ -3,7 +3,38 @@
 
 mod config;
 mod effect;
+mod ram_flash;
 mod razer_protocol;
+
+core::arch::global_asm!(
+    ".section .flash_boot,\"ax\"",
+    ".global _flash_ram_boot",
+    ".type _flash_ram_boot,%function",
+    ".thumb_func",
+    "_flash_ram_boot:",
+    "    cpsid i",
+    "    ldr r0, =__sram_vma",
+    "    ldr r1, =__eram_vma",
+    "    ldr r2, =__sram_lma",
+    "0:",
+    "    cmp r0, r1",
+    "    bhs 1f",
+    "    ldm r2!, {{r3}}",
+    "    stm r0!, {{r3}}",
+    "    b 0b",
+    "1:",
+    "    ldr r0, =0xE000ED08",
+    "    ldr r1, =__sram_vma",
+    "    str r1, [r0]",
+    "    dsb",
+    "    isb",
+    "    ldr r0, [r1, #0]",
+    "    msr msp, r0",
+    "    ldr r0, [r1, #4]",
+    "    cpsie i",
+    "    bx r0",
+    "    .ltorg",
+);
 
 use core::cell::RefCell;
 use core::fmt::Write as _;
@@ -15,15 +46,14 @@ use defmt_rtt as _;
 use embassy_boot_rp::{BlockingFirmwareUpdater, FirmwareUpdaterConfig};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
 use embassy_executor::{Executor, Spawner};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_rp::clocks::ClockConfig;
-use embassy_rp::flash::{Blocking, Flash};
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::interrupt::typelevel::{
     Binding, Handler, PIO0_IRQ_0 as Pio0Irq0, USBCTRL_IRQ as UsbCtrlIrq,
 };
 use embassy_rp::multicore::{Stack, spawn_core1};
-use embassy_rp::peripherals::{FLASH, PIO0, PIN_14, PIN_15, USB};
+use embassy_rp::peripherals::{PIO0, PIN_14, PIN_15, USB};
 use embassy_rp::watchdog::Watchdog;
 use embassy_rp::{Peri, pio, usb};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
@@ -63,6 +93,7 @@ use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
 
 use crate::config::{EffectConfig, config_flash_offset};
 use crate::effect::ReactiveMatrix;
+use crate::ram_flash::RamFlash;
 use crate::razer_protocol::{
     MATRIX_COLS, MATRIX_ROWS, RAZER_VID, SET_REPORT_W_INDEX, build_custom_frame_row,
     build_enable_custom_frame, build_init_normal_mode, hid_keycode_to_coord, is_huntsman_pid,
@@ -76,7 +107,7 @@ const DFU_BLOCK_SIZE: usize = 256;
 /// Hardware watchdog timeout (must stay <= 8.38 s on RP2040).
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(8);
 
-type AppFlash = Flash<'static, FLASH, Blocking, FLASH_SIZE>;
+type AppFlash = RamFlash<'static, FLASH_SIZE>;
 type AppFlashPartition = BlockingPartition<'static, NoopRawMutex, AppFlash>;
 type SharedFlash = BlockingMutex<NoopRawMutex, RefCell<AppFlash>>;
 
@@ -119,6 +150,9 @@ static LED_REPORT_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 static CONFIG_SIGNAL: Signal<CriticalSectionRawMutex, EffectConfig> = Signal::new();
 /// Core 0 DFU handler -> dfu_reset_task: defer soft reset until GetStatus reply completes.
 static DFU_RESET_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Core 0 dfu_reset_task -> hid_forward_task: flush an empty all-keys-released report before reset.
+static RELEASE_KEYS_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 struct NoopReset;
 
@@ -379,8 +413,8 @@ fn main() -> ! {
     // once the main loop starts, rgb_effect_task blinks it as a heartbeat.
     let led = Output::new(p.PIN_25, Level::High);
 
-    // Initialize blocking QSPI flash controller (Core 0 only) for bootloader, DFU, and config.
-    let flash = AppFlash::new_blocking(p.FLASH);
+    // Initialize SRAM-safe QSPI flash controller (Core 0 only) for bootloader, DFU, and config.
+    let flash = AppFlash::new(p.FLASH);
     let flash_mutex = FLASH_CELL.init(BlockingMutex::new(RefCell::new(flash)));
 
     let config_offset = config_flash_offset();
@@ -514,12 +548,17 @@ async fn usb_device_task(mut usb: UsbDevice<'static, usb::Driver<'static, USB>>)
     usb.run().await;
 }
 
-/// Defers the DFU reboot briefly so `dfuMANIFEST` -> `dfuIDLE` completes cleanly
-/// and `dfu-util` exits with status 0 before swapping banks.
+/// Defers the DFU reboot briefly so `dfuMANIFEST` -> `dfuIDLE` completes cleanly,
+/// flushes an all-keys-released HID report so held keys don't auto-repeat across reboot,
+/// and then resets into the bootloader to swap banks.
 #[embassy_executor::task]
 async fn dfu_reset_task() {
     DFU_RESET_SIGNAL.wait().await;
-    Timer::after_millis(100).await;
+    Timer::after_millis(80).await;
+    DFU_REBOOTING.store(true, core::sync::atomic::Ordering::Release);
+    while KEY_REPORT_CHANNEL.try_receive().is_ok() {}
+    RELEASE_KEYS_SIGNAL.signal(());
+    Timer::after_millis(25).await;
     cortex_m::peripheral::SCB::sys_reset();
 }
 
@@ -533,7 +572,18 @@ async fn hid_forward_task(mut writer: HidWriter<'static, usb::Driver<'static, US
     let mut prev_keys = [0u8; 6];
 
     loop {
-        let report = KEY_REPORT_CHANNEL.receive().await;
+        let report = match select(KEY_REPORT_CHANNEL.receive(), RELEASE_KEYS_SIGNAL.wait()).await {
+            Either::Second(()) => {
+                let _ = writer.write(&[0u8; 8]).await;
+                continue;
+            }
+            Either::First(report) => {
+                if DFU_REBOOTING.load(core::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                report
+            }
+        };
 
         if let Err(e) = writer.write(&report).await {
             warn!("USB HID IN write failed: {:?}", e);
