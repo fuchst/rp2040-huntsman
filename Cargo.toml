@@ -1,0 +1,48 @@
+[workspace]
+members = ["."]
+exclude = ["bootloader"]
+resolver = "2"
+
+[package]
+name = "rp2040-huntsman"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["inline-asm"] }
+cortex-m-rt = "0.7"
+defmt = "1.0"
+defmt-rtt = "1.0"
+panic-probe = { version = "1.0", features = ["print-defmt"] }
+
+embassy-boot = "0.7.0"
+embassy-boot-rp = "0.10.0"
+embassy-embedded-hal = "0.6.0"
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-futures = "0.1"
+embassy-rp = { version = "0.10.0", features = ["rp2040", "boot2-none", "time-driver", "critical-section-impl", "defmt"] }
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
+embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-usb = { version = "0.6.0", features = ["defmt", "usbd-hid", "max-interface-count-8", "max-handler-count-8"] }
+embassy-usb-dfu = { version = "0.3.0", features = ["dfu", "cortex-m", "defmt"] }
+embassy-usb-driver = "0.2.2"
+embassy-usb-host = { version = "0.1.0", features = ["defmt"] }
+rp-pio-usb-host = { version = "0.1.0", features = ["rp2040"] }
+
+embedded-storage = "0.3"
+embedded-storage-async = "0.4"
+portable-atomic = { version = "1", default-features = false, features = ["critical-section"] }
+static_cell = "2.1"
+usbd-hid = "0.9"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+debug-assertions = false
+incremental = false
+lto = "fat"
+opt-level = "s"
+overflow-checks = false
+
+[patch.crates-io]
+rp-pio-usb-host = { path = "vendor/rp-pio-usb-host" }

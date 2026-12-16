@@ -1,0 +1,1153 @@
+#![no_std]
+#![no_main]
+
+mod config;
+mod effect;
+mod razer_protocol;
+
+use core::cell::RefCell;
+use core::fmt::Write as _;
+use core::ptr::addr_of_mut;
+
+use cortex_m_rt::entry;
+use defmt::{error, info, warn};
+use defmt_rtt as _;
+use embassy_boot_rp::{BlockingFirmwareUpdater, FirmwareUpdaterConfig};
+use embassy_embedded_hal::flash::partition::BlockingPartition;
+use embassy_executor::{Executor, Spawner};
+use embassy_futures::select::{Either3, select3};
+use embassy_rp::clocks::ClockConfig;
+use embassy_rp::flash::{Blocking, Flash};
+use embassy_rp::gpio::{Level, Output};
+use embassy_rp::interrupt::typelevel::{
+    Binding, Handler, PIO0_IRQ_0 as Pio0Irq0, USBCTRL_IRQ as UsbCtrlIrq,
+};
+use embassy_rp::multicore::{Stack, spawn_core1};
+use embassy_rp::peripherals::{FLASH, PIO0, PIN_14, PIN_15, USB};
+use embassy_rp::watchdog::Watchdog;
+use embassy_rp::{Peri, pio, usb};
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
+use embassy_sync::blocking_mutex::CriticalSectionMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
+use embassy_usb::class::hid::{
+    Config as HidConfig, HidBootProtocol, HidReader, HidReaderWriter, HidSubclass, HidWriter,
+    ReportId, RequestHandler, State as HidState,
+};
+use embassy_usb::control::OutResponse;
+use embassy_usb::driver::EndpointError;
+use embassy_usb::{Builder, Config as UsbConfig, UsbDevice};
+use embassy_usb::class::dfu::consts::Status as DfuStatus;
+use embassy_usb::class::dfu::dfu_mode::{
+    DfuState, Handler as DfuHandler, usb_dfu as usb_dfu_mode,
+};
+use embassy_usb_dfu::consts::DfuAttributes;
+use embassy_usb_dfu::{FirmwareHandler, Reset as DfuReset};
+use embassy_usb_driver::host::{
+    TimeoutConfig, UsbHostAllocator, UsbHostController, UsbPipe, pipe,
+};
+use embassy_usb_driver::{Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointType, Speed};
+use embassy_usb_host::EnumerationError;
+use embassy_usb_host::class::hid::{HidHost, PROTOCOL_BOOT, find_hid};
+use embassy_usb_host::control::SetupPacket;
+use embassy_usb_host::{BusController, BusHandle, BusRoute, BusState};
+use panic_probe as _;
+use rp_pio_usb_host::{
+    Bus as PioBus, PioUsbAllocator, PioUsbController, Pulldown, wire_debug_snapshot,
+};
+use static_cell::StaticCell;
+use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
+
+use crate::config::{EffectConfig, config_flash_offset};
+use crate::effect::ReactiveMatrix;
+use crate::razer_protocol::{
+    MATRIX_COLS, MATRIX_ROWS, RAZER_VID, SET_REPORT_W_INDEX, build_custom_frame_row,
+    build_enable_custom_frame, build_init_normal_mode, hid_keycode_to_coord, is_huntsman_pid,
+    modifier_bit_to_coord, set_report_setup_bytes_with_index,
+};
+
+/// RP2040 total QSPI flash size: 2 MiB.
+const FLASH_SIZE: usize = 2 * 1024 * 1024;
+/// DFU transfer block size (matches RP2040 256-byte flash program page).
+const DFU_BLOCK_SIZE: usize = 256;
+/// Hardware watchdog timeout (must stay <= 8.38 s on RP2040).
+const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(8);
+
+type AppFlash = Flash<'static, FLASH, Blocking, FLASH_SIZE>;
+type AppFlashPartition = BlockingPartition<'static, NoopRawMutex, AppFlash>;
+type SharedFlash = BlockingMutex<NoopRawMutex, RefCell<AppFlash>>;
+
+/// Interrupt bindings placed in SRAM (`.data.ram_func`) so time-critical USB/PIO
+/// interrupt vectors remain executable even while QSPI XIP is paused for flash writes.
+#[derive(Copy, Clone)]
+struct RamIrqs;
+
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".data.ram_func")]
+unsafe extern "C" fn USBCTRL_IRQ() {
+    unsafe {
+        <usb::InterruptHandler<USB> as Handler<UsbCtrlIrq>>::on_interrupt();
+    }
+}
+
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".data.ram_func")]
+unsafe extern "C" fn PIO0_IRQ_0() {
+    unsafe {
+        <pio::InterruptHandler<PIO0> as Handler<Pio0Irq0>>::on_interrupt();
+    }
+}
+
+unsafe impl Binding<UsbCtrlIrq, usb::InterruptHandler<USB>> for RamIrqs {}
+unsafe impl Binding<Pio0Irq0, pio::InterruptHandler<PIO0>> for RamIrqs {}
+
+/// Core 1 -> Core 0: raw 8-byte HID boot keyboard reports for immediate forwarding to PC.
+static KEY_REPORT_CHANNEL: Channel<CriticalSectionRawMutex, [u8; 8], 16> = Channel::new();
+/// Core 0 HID / serial -> Core 0 effect engine: key trigger coordinates `(row, col)`.
+static KEY_EVENT_CHANNEL: Channel<CriticalSectionRawMutex, (u8, u8), 32> = Channel::new();
+/// Core 0 effect engine -> Core 1 PIO-USB host: latest rendered 6x22 RGB matrix.
+static RGB_FRAME_SIGNAL: Signal<CriticalSectionRawMutex, [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> =
+    Signal::new();
+/// Core 0 PC HID OUT -> Core 1 keyboard: LED lock-key bitmask (Num/Caps/Scroll Lock).
+static LED_REPORT_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
+/// Core 0 CDC-ACM serial -> Core 0 effect engine: validated runtime config updates.
+static CONFIG_SIGNAL: Signal<CriticalSectionRawMutex, EffectConfig> = Signal::new();
+/// Core 0 DFU handler -> dfu_reset_task: defer soft reset until GetStatus reply completes.
+static DFU_RESET_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+struct NoopReset;
+
+impl DfuReset for NoopReset {
+    fn sys_reset(&self) {}
+}
+
+struct CleanDfuHandler<'d> {
+    inner: FirmwareHandler<'d, AppFlashPartition, AppFlashPartition, NoopReset, DFU_BLOCK_SIZE>,
+}
+
+impl<'d> DfuHandler for CleanDfuHandler<'d> {
+    fn start(&mut self) -> Result<(), DfuStatus> {
+        self.inner.start()
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), DfuStatus> {
+        self.inner.write(data)
+    }
+
+    fn finish(&mut self) -> Result<(), DfuStatus> {
+        self.inner.finish()?;
+        DFU_RESET_SIGNAL.signal(());
+        Ok(())
+    }
+
+    fn system_reset(&mut self) {
+        self.inner.system_reset();
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum HostStage {
+    Waiting,
+    Connected,
+    EnumFailed,
+    NoHid,
+    Running,
+    Disconnected,
+}
+
+impl HostStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting_for_attach",
+            Self::Connected => "enumerating",
+            Self::EnumFailed => "enum_failed",
+            Self::NoHid => "no_hid_interface",
+            Self::Running => "running_hid",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum DiagErr {
+    None,
+    EnumTimeout,
+    EnumBadResponse,
+    EnumStall,
+    EnumInvalidDesc,
+    EnumNoPipe,
+    EnumReqFailed,
+    EnumOther,
+    NoHid,
+    HidReadErr,
+    InitReportErr,
+    CustomFrameErr,
+    RgbErr,
+}
+
+impl DiagErr {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::EnumTimeout => "enum_timeout",
+            Self::EnumBadResponse => "enum_bad_response_crc",
+            Self::EnumStall => "enum_stall",
+            Self::EnumInvalidDesc => "enum_invalid_desc",
+            Self::EnumNoPipe => "enum_no_pipe",
+            Self::EnumReqFailed => "enum_req_failed",
+            Self::EnumOther => "enum_other",
+            Self::NoHid => "no_hid_iface",
+            Self::HidReadErr => "hid_read_err",
+            Self::InitReportErr => "razer_init_set_report_err",
+            Self::CustomFrameErr => "razer_custom_frame_err",
+            Self::RgbErr => "razer_rgb_row_err",
+        }
+    }
+
+    fn from_enum_error(err: &EnumerationError) -> Self {
+        match err {
+            EnumerationError::Transfer(p) => match p {
+                embassy_usb_driver::host::PipeError::Timeout => Self::EnumTimeout,
+                embassy_usb_driver::host::PipeError::BadResponse => Self::EnumBadResponse,
+                embassy_usb_driver::host::PipeError::Stall => Self::EnumStall,
+                _ => Self::EnumOther,
+            },
+            EnumerationError::InvalidDescriptor => Self::EnumInvalidDesc,
+            EnumerationError::NoPipe => Self::EnumNoPipe,
+            EnumerationError::RequestFailed => Self::EnumReqFailed,
+            _ => Self::EnumOther,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct HostDiag {
+    stage: HostStage,
+    speed: Option<Speed>,
+    vid: u16,
+    pid: u16,
+    is_huntsman: bool,
+    hid_iface: u8,
+    hid_ep: u8,
+    hid_mps: u16,
+    ep0_mps: u8,
+    razer_windex: u16,
+    connects: u32,
+    enum_ok: u32,
+    enum_err: u32,
+    reports_in: u32,
+    reports_sent: u32,
+    init_ok: bool,
+    rgb_ok: u32,
+    rgb_err: u32,
+    last_err: DiagErr,
+}
+
+impl HostDiag {
+    const fn new() -> Self {
+        Self {
+            stage: HostStage::Waiting,
+            speed: None,
+            vid: 0,
+            pid: 0,
+            is_huntsman: false,
+            hid_iface: 0,
+            hid_ep: 0,
+            hid_mps: 0,
+            ep0_mps: 0,
+            razer_windex: SET_REPORT_W_INDEX,
+            connects: 0,
+            enum_ok: 0,
+            enum_err: 0,
+            reports_in: 0,
+            reports_sent: 0,
+            init_ok: false,
+            rgb_ok: 0,
+            rgb_err: 0,
+            last_err: DiagErr::None,
+        }
+    }
+}
+
+static HOST_DIAG: CriticalSectionMutex<RefCell<HostDiag>> =
+    CriticalSectionMutex::new(RefCell::new(HostDiag::new()));
+
+fn update_diag(f: impl FnOnce(&mut HostDiag)) {
+    HOST_DIAG.lock(|cell| f(&mut cell.borrow_mut()));
+}
+
+/// Read true electrical pad levels of GP15 (D+) and GP14 (D-) before PIO INOVER.
+#[inline]
+fn read_usb_pad_levels() -> (bool, bool) {
+    // RP2040 IO_BANK0 GPIO_STATUS registers sit at 0x4001_4000 + 8 * gpio; bit 17 is INFROMPAD.
+    unsafe {
+        let dp = core::ptr::read_volatile((0x4001_4000u32 + 15 * 8) as *const u32);
+        let dm = core::ptr::read_volatile((0x4001_4000u32 + 14 * 8) as *const u32);
+        ((dp & (1 << 17)) != 0, (dm & (1 << 17)) != 0)
+    }
+}
+
+/// Set 8 mA drive strength and fast slew rate on GP14/GP15 for cleaner 12 Mbps edges over long cables.
+fn configure_usb_pad_drive() {
+    // RP2040 PADS_BANK0 GPIO(n) sits at 0x4001_c000 + 4 + 4 * n; DRIVE[5:4]=0b10 (8mA), SLEWFAST[0]=1.
+    for gpio in [14u32, 15u32] {
+        let addr = (0x4001_c000u32 + 4 + 4 * gpio) as *mut u32;
+        unsafe {
+            let mut val = core::ptr::read_volatile(addr);
+            val = (val & !(0b11 << 4)) | (0b10 << 4) | 1;
+            core::ptr::write_volatile(addr, val);
+        }
+    }
+}
+
+static mut CORE1_STACK: Stack<16384> = Stack::new();
+static EXECUTOR0: StaticCell<Executor> = StaticCell::new();
+static EXECUTOR1: StaticCell<Executor> = StaticCell::new();
+
+static FLASH_CELL: StaticCell<SharedFlash> = StaticCell::new();
+static BOOT_ALIGNED: StaticCell<[u8; 1]> = StaticCell::new();
+static DFU_ALIGNED: StaticCell<[u8; 1]> = StaticCell::new();
+static DFU_STATE: StaticCell<DfuState<CleanDfuHandler<'static>>> = StaticCell::new();
+
+static HID_STATE: StaticCell<HidState<'static>> = StaticCell::new();
+static HID_REQ_HANDLER: StaticCell<ProxyHidRequestHandler> = StaticCell::new();
+static CDC_STATE: StaticCell<CdcState<'static>> = StaticCell::new();
+static CONFIG_DESC: StaticCell<[u8; 512]> = StaticCell::new();
+static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+static MSOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+static CONTROL_BUF: StaticCell<[u8; DFU_BLOCK_SIZE]> = StaticCell::new();
+
+static PIO_BUS: StaticCell<PioBus<'static, PIO0>> = StaticCell::new();
+static HOST_BUS_STATE: BusState = BusState::new();
+
+struct ProxyHidRequestHandler;
+
+impl RequestHandler for ProxyHidRequestHandler {
+    fn set_report(&mut self, id: ReportId, data: &[u8]) -> OutResponse {
+        if let ReportId::Out(_) = id {
+            if let Some(&leds) = data.first() {
+                LED_REPORT_SIGNAL.signal(leds);
+                return OutResponse::Accepted;
+            }
+        }
+        OutResponse::Rejected
+    }
+}
+
+struct StackText<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackText<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackText<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+#[entry]
+fn main() -> ! {
+    // 192 MHz system clock gives exact integer dividers (/4 -> 48 MHz TX, /2 -> 96 MHz RX)
+    // for jitter-free Full-Speed PIO USB while keeping the native USB peripheral at 48 MHz.
+    let clocks = ClockConfig::system_freq(192_000_000).expect("valid 192 MHz clock config");
+    let p = embassy_rp::init(embassy_rp::config::Config::new(clocks));
+
+    // Turn on onboard LED (GP25) immediately as a boot-stage indicator;
+    // once the main loop starts, rgb_effect_task blinks it as a heartbeat.
+    let led = Output::new(p.PIN_25, Level::High);
+
+    // Initialize blocking QSPI flash controller (Core 0 only) for bootloader, DFU, and config.
+    let flash = AppFlash::new_blocking(p.FLASH);
+    let flash_mutex = FLASH_CELL.init(BlockingMutex::new(RefCell::new(flash)));
+
+    let config_offset = config_flash_offset();
+    let (initial_config, loaded_from_flash) =
+        flash_mutex.lock(|f| EffectConfig::load_from_flash(&mut *f.borrow_mut(), config_offset));
+    info!(
+        "EffectConfig loaded (from_flash={}): {:?}",
+        loaded_from_flash, initial_config
+    );
+
+    let mut boot_updater = BlockingFirmwareUpdater::new(
+        FirmwareUpdaterConfig::from_linkerfile_blocking(flash_mutex, flash_mutex),
+        BOOT_ALIGNED.init([0; 1]),
+    );
+    let boot_state = boot_updater.get_state();
+
+    // Confirm the active image before starting Core 1 or USB so initial flash
+    // state writes never stall USB enumeration or pause Core 1 mid-init.
+    match boot_updater.mark_booted() {
+        Ok(()) => info!("Boot confirmed (previous state: {:?})", boot_state),
+        Err(e) => error!("mark_booted failed: {:?}", e),
+    }
+
+    let pio0 = p.PIO0;
+    let pin_dp = p.PIN_15;
+    let pin_dm = p.PIN_14;
+
+    // Launch Core 1 for bit-banged Full-Speed PIO-USB Host (GP15 = D+, GP14 = D-).
+    spawn_core1(
+        p.CORE1,
+        unsafe { &mut *addr_of_mut!(CORE1_STACK) },
+        move || {
+            let executor1 = EXECUTOR1.init(Executor::new());
+            executor1.run(|spawner| {
+                core1_init(spawner, pio0, pin_dp, pin_dm);
+            });
+        },
+    );
+
+    // Build Core 0 Composite USB Device:
+    // - Interface 0: Boot HID Keyboard
+    // - Interface 1: Live DFU 1.1
+    // - Interfaces 2-3: CDC-ACM Serial (config CLI with validation)
+    let driver = usb::Driver::new(p.USB, RamIrqs);
+    let mut usb_config = UsbConfig::new(0x2E8A, 0x4226);
+    usb_config.manufacturer = Some("rp2040-huntsman");
+    usb_config.product = Some("Huntsman HID Proxy + DFU + CDC");
+    usb_config.serial_number = Some("RH-RP2040-001");
+    usb_config.max_power = 500;
+    usb_config.max_packet_size_0 = 64;
+
+    let mut builder = Builder::new(
+        driver,
+        usb_config,
+        CONFIG_DESC.init([0; 512]),
+        BOS_DESC.init([0; 256]),
+        MSOS_DESC.init([0; 256]),
+        CONTROL_BUF.init([0; DFU_BLOCK_SIZE]),
+    );
+
+    let hid_req = HID_REQ_HANDLER.init(ProxyHidRequestHandler);
+    let hid_state = HID_STATE.init(HidState::new());
+    let hid_config = HidConfig {
+        report_descriptor: KeyboardReport::desc(),
+        request_handler: Some(hid_req),
+        poll_ms: 1,
+        max_packet_size: 8,
+        hid_subclass: HidSubclass::Boot,
+        hid_boot_protocol: HidBootProtocol::Keyboard,
+    };
+    let hid = HidReaderWriter::<_, 1, 8>::new(&mut builder, hid_state, hid_config);
+    let (hid_reader, hid_writer) = hid.split();
+
+    let dfu_updater = BlockingFirmwareUpdater::new(
+        FirmwareUpdaterConfig::from_linkerfile_blocking(flash_mutex, flash_mutex),
+        DFU_ALIGNED.init([0; 1]),
+    );
+    let dfu_handler = CleanDfuHandler {
+        inner: FirmwareHandler::new(dfu_updater, NoopReset),
+    };
+    let dfu_state = DFU_STATE.init(DfuState::new(
+        dfu_handler,
+        DfuAttributes::CAN_DOWNLOAD | DfuAttributes::MANIFESTATION_TOLERANT,
+    ));
+    usb_dfu_mode(&mut builder, dfu_state, DFU_BLOCK_SIZE, |_| {});
+
+    let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(CdcState::new()), 64);
+
+    let usb_dev = builder.build();
+
+    let mut watchdog = Watchdog::new(p.WATCHDOG);
+    watchdog.start(WATCHDOG_TIMEOUT);
+
+    let executor0 = EXECUTOR0.init(Executor::new());
+    executor0.run(|spawner| {
+        spawner.spawn(usb_device_task(usb_dev).unwrap());
+        spawner.spawn(dfu_reset_task().unwrap());
+        spawner.spawn(hid_forward_task(hid_writer).unwrap());
+        spawner.spawn(hid_out_task(hid_reader).unwrap());
+        spawner.spawn(cdc_serial_task(cdc, flash_mutex, initial_config).unwrap());
+        spawner.spawn(rgb_effect_task(watchdog, led, initial_config).unwrap());
+    })
+}
+
+fn core1_init(
+    spawner: Spawner,
+    pio0: Peri<'static, PIO0>,
+    dp: Peri<'static, PIN_15>,
+    dm: Peri<'static, PIN_14>,
+) {
+    let bus = PIO_BUS.init(PioBus::new(
+        pio0,
+        dp,
+        dm,
+        RamIrqs,
+        // Hardware has external 22-33 ohm series + 15k pulldown resistors;
+        // change to Pulldown::Internal only if testing without external pulldowns.
+        Pulldown::External,
+    ));
+    configure_usb_pad_drive();
+
+    let controller = bus.controller();
+    let (bus_ctrl, bus_handle) = embassy_usb_host::bus(controller, &HOST_BUS_STATE);
+
+    spawner.spawn(pio_usb_idle_task(bus).unwrap());
+    spawner.spawn(pio_usb_host_task(bus_ctrl, bus_handle).unwrap());
+}
+
+#[embassy_executor::task]
+async fn usb_device_task(mut usb: UsbDevice<'static, usb::Driver<'static, USB>>) {
+    usb.run().await;
+}
+
+/// Defers the DFU reboot briefly so `dfuMANIFEST` -> `dfuIDLE` completes cleanly
+/// and `dfu-util` exits with status 0 before swapping banks.
+#[embassy_executor::task]
+async fn dfu_reset_task() {
+    DFU_RESET_SIGNAL.wait().await;
+    Timer::after_millis(100).await;
+    cortex_m::peripheral::SCB::sys_reset();
+}
+
+/// Immediately forwards incoming 8-byte keyboard reports from Core 1 to the host PC,
+/// and extracts newly pressed key coordinates for the RGB ripple engine.
+#[embassy_executor::task]
+async fn hid_forward_task(mut writer: HidWriter<'static, usb::Driver<'static, USB>, 8>) {
+    writer.ready().await;
+
+    let mut prev_modifiers = 0u8;
+    let mut prev_keys = [0u8; 6];
+
+    loop {
+        let report = KEY_REPORT_CHANNEL.receive().await;
+
+        if let Err(e) = writer.write(&report).await {
+            warn!("USB HID IN write failed: {:?}", e);
+            writer.ready().await;
+        } else {
+            update_diag(|d| d.reports_sent = d.reports_sent.wrapping_add(1));
+        }
+
+        // Detect rising-edge modifier presses.
+        let new_mods = report[0] & !prev_modifiers;
+        if new_mods != 0 {
+            for bit in 0..8u8 {
+                if (new_mods & (1 << bit)) != 0 {
+                    if let Some(coord) = modifier_bit_to_coord(bit) {
+                        let _ = KEY_EVENT_CHANNEL.try_send(coord);
+                    }
+                }
+            }
+        }
+        prev_modifiers = report[0];
+
+        // Detect rising-edge standard HID key presses (ignoring 0x00 empty / 0x01 rollover).
+        let curr_keys: [u8; 6] = [
+            report[2], report[3], report[4], report[5], report[6], report[7],
+        ];
+        for &k in curr_keys.iter() {
+            if k > 0x03 && !prev_keys.contains(&k) {
+                if let Some(coord) = hid_keycode_to_coord(k) {
+                    let _ = KEY_EVENT_CHANNEL.try_send(coord);
+                }
+            }
+        }
+        prev_keys = curr_keys;
+    }
+}
+
+/// Reads 1-byte HID keyboard LED reports (Caps/Num/Scroll Lock) from the host PC.
+#[embassy_executor::task]
+async fn hid_out_task(mut reader: HidReader<'static, usb::Driver<'static, USB>, 1>) {
+    let mut buf = [0u8; 1];
+    loop {
+        reader.ready().await;
+        match reader.read(&mut buf).await {
+            Ok(n) if n > 0 => LED_REPORT_SIGNAL.signal(buf[0]),
+            Ok(_) => {}
+            Err(_) => Timer::after_millis(10).await,
+        }
+    }
+}
+
+/// Interactive CDC-ACM serial CLI for validating, live-previewing, and persisting effect settings.
+#[embassy_executor::task]
+async fn cdc_serial_task(
+    mut cdc: CdcAcmClass<'static, usb::Driver<'static, USB>>,
+    flash: &'static SharedFlash,
+    initial_config: EffectConfig,
+) {
+    let config_offset = config_flash_offset();
+    let mut live_cfg = initial_config;
+    let mut rx_buf = [0u8; 64];
+    let mut line_buf = [0u8; 128];
+
+    loop {
+        cdc.wait_connection().await;
+        let mut line_len = 0usize;
+
+        'connected: loop {
+            match cdc.read_packet(&mut rx_buf).await {
+                Ok(n) => {
+                    for &b in &rx_buf[..n] {
+                        match b {
+                            b'\r' | b'\n' => {
+                                let line = core::str::from_utf8(&line_buf[..line_len])
+                                    .unwrap_or("")
+                                    .trim();
+                                line_len = 0;
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                let reply = handle_cdc_command(
+                                    line,
+                                    &mut live_cfg,
+                                    flash,
+                                    config_offset,
+                                );
+                                if write_cdc_bytes(&mut cdc, reply.as_str().as_bytes())
+                                    .await
+                                    .is_err()
+                                {
+                                    break 'connected;
+                                }
+                            }
+                            0x08 | 0x7F => {
+                                line_len = line_len.saturating_sub(1);
+                            }
+                            b if (0x20..=0x7E).contains(&b) => {
+                                if line_len < line_buf.len() {
+                                    line_buf[line_len] = b;
+                                    line_len += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(EndpointError::Disabled) => break 'connected,
+                Err(_) => Timer::after_millis(5).await,
+            }
+        }
+    }
+}
+
+fn handle_cdc_command(
+    line: &str,
+    live_cfg: &mut EffectConfig,
+    flash: &'static SharedFlash,
+    config_offset: u32,
+) -> StackText<768> {
+    let mut out = StackText::<768>::new();
+
+    if line == "help" {
+        let _ = writeln!(
+            out,
+            "Commands:\r\n  status            (USB host, GPIO D+/D-, HID/RGB counters)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
+        );
+        return out;
+    }
+
+    if line == "status" {
+        let diag = HOST_DIAG.lock(|cell| *cell.borrow());
+        let (dp_pad, dm_pad) = read_usb_pad_levels();
+        let line_hint = match (dp_pad, dm_pad) {
+            (false, false) => "SE0 (no device, missing VBUS/GND, or open D+/D-)",
+            (true, false) => "FS J-state (D+ pulled high on GP15)",
+            (false, true) => "LS J / swapped D+/D- (GP14 high!)",
+            (true, true) => "BOTH HIGH (check 15k pulldowns to GND)",
+        };
+        let speed_str = match diag.speed {
+            Some(Speed::Full) => "Full",
+            Some(Speed::Low) => "Low",
+            _ => "None",
+        };
+        let _ = writeln!(out, "stage: {}", diag.stage.as_str());
+        let _ = writeln!(
+            out,
+            "pins: GP15(D+)={} GP14(D-)={} -> {}",
+            dp_pad as u8, dm_pad as u8, line_hint
+        );
+        let _ = writeln!(
+            out,
+            "clk_sys: {} Hz | speed: {}",
+            embassy_rp::clocks::clk_sys_freq(),
+            speed_str
+        );
+        let _ = writeln!(
+            out,
+            "device: {:04x}:{:04x} huntsman={} mps0={} hid_if={} ep=0x{:02x} mps={} widx={}",
+            diag.vid,
+            diag.pid,
+            diag.is_huntsman,
+            diag.ep0_mps,
+            diag.hid_iface,
+            diag.hid_ep,
+            diag.hid_mps,
+            diag.razer_windex
+        );
+        let _ = writeln!(
+            out,
+            "counts: conn={} enum_ok={} enum_err={} hid_in={} hid_pc={}",
+            diag.connects, diag.enum_ok, diag.enum_err, diag.reports_in, diag.reports_sent
+        );
+        let _ = writeln!(
+            out,
+            "razer: init_ok={} rgb_ok={} rgb_err={} last_err={}",
+            diag.init_ok,
+            diag.rgb_ok,
+            diag.rgb_err,
+            diag.last_err.as_str()
+        );
+        let w = wire_debug_snapshot();
+        let _ = writeln!(
+            out,
+            "wire_tx: ack={} norep={} stall={} other={} last=0x{:08x}",
+            w.tx_ok, w.tx_no_reply, w.tx_stall, w.tx_other, w.last_tx_word
+        );
+        let _ = writeln!(
+            out,
+            "wire_in: ok={} norep={} nak={} crc={} other={} last=0x{:08x}",
+            w.in_ok, w.in_no_reply, w.in_nak, w.in_bad_crc, w.in_other, w.last_in_word
+        );
+        return out;
+    }
+
+    if line == "show" {
+        let _ = live_cfg.write_summary(&mut out);
+        return out;
+    }
+
+    if line == "test" {
+        let _ = KEY_EVENT_CHANNEL.try_send((2, 7));
+        let _ = writeln!(out, "OK: triggered ripple at (2,7)");
+        return out;
+    }
+
+    if line == "reset" {
+        *live_cfg = EffectConfig::default();
+        CONFIG_SIGNAL.signal(*live_cfg);
+        let _ = writeln!(out, "OK: defaults loaded (run 'save' to persist)");
+        return out;
+    }
+
+    if line == "save" {
+        let res = flash.lock(|f| live_cfg.save_to_flash(&mut *f.borrow_mut(), config_offset));
+        match res {
+            Ok(()) => {
+                let _ = writeln!(out, "OK: saved to flash");
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR: {}", e);
+            }
+        }
+        return out;
+    }
+
+    // Parse either "set <key> <val>" or "<key>=<val>".
+    let kv = if let Some(rest) = line.strip_prefix("set ") {
+        let rest = rest.trim();
+        rest.split_once(' ').or_else(|| rest.split_once('='))
+    } else {
+        line.split_once('=')
+    };
+
+    if let Some((key, val)) = kv {
+        match live_cfg.set_key_value(key, val) {
+            Ok(()) => {
+                CONFIG_SIGNAL.signal(*live_cfg);
+                let _ = writeln!(out, "OK: {}={}", key.trim(), val.trim());
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR: {}", e);
+            }
+        }
+    } else {
+        let _ = writeln!(out, "ERR: unknown command (try 'help')");
+    }
+
+    out
+}
+
+async fn write_cdc_bytes(
+    cdc: &mut CdcAcmClass<'static, usb::Driver<'static, USB>>,
+    data: &[u8],
+) -> Result<(), EndpointError> {
+    let mut pkt = [0u8; 64];
+    let mut len = 0usize;
+    let mut prev = 0u8;
+    let mut need_zlp = false;
+
+    for &b in data {
+        if b == b'\n' && prev != b'\r' {
+            pkt[len] = b'\r';
+            len += 1;
+            if len == 64 {
+                cdc.write_packet(&pkt).await?;
+                len = 0;
+            }
+        }
+        pkt[len] = b;
+        len += 1;
+        need_zlp = false;
+        if len == 64 {
+            cdc.write_packet(&pkt).await?;
+            len = 0;
+            need_zlp = true;
+        }
+        prev = b;
+    }
+
+    if len > 0 {
+        cdc.write_packet(&pkt[..len]).await?;
+    } else if need_zlp {
+        cdc.write_packet(&[]).await?;
+    }
+    Ok(())
+}
+
+/// Runs the reactive 6x22 RGB effect simulation and feeds the hardware watchdog.
+#[embassy_executor::task]
+async fn rgb_effect_task(
+    mut watchdog: Watchdog,
+    mut led: Output<'static>,
+    initial_config: EffectConfig,
+) {
+    let mut matrix = ReactiveMatrix::with_config(initial_config);
+    let mut current_fps = initial_config.fps;
+    let mut ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
+    let mut frame_count: u32 = 0;
+
+    loop {
+        ticker.next().await;
+
+        if let Some(new_cfg) = CONFIG_SIGNAL.try_take() {
+            matrix.set_config(new_cfg);
+            if new_cfg.fps != current_fps {
+                current_fps = new_cfg.fps;
+                ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
+            }
+        }
+
+        while let Ok((row, col)) = KEY_EVENT_CHANNEL.try_receive() {
+            matrix.trigger_key(row, col);
+        }
+
+        let frame = *matrix.step();
+        RGB_FRAME_SIGNAL.signal(frame);
+
+        frame_count = frame_count.wrapping_add(1);
+        let stage = HOST_DIAG.lock(|cell| cell.borrow().stage);
+        match stage {
+            HostStage::Running => {
+                // Fast ~5 Hz blink: USB keyboard detected and HID polling active.
+                let step = (current_fps as u32 / 10).max(1);
+                if frame_count % step == 0 {
+                    led.toggle();
+                }
+            }
+            HostStage::EnumFailed | HostStage::NoHid => {
+                // Double-flash once per second: attach seen, enumeration/HID failed.
+                let phase = frame_count % (current_fps as u32).max(10);
+                let step = (current_fps as u32 / 10).max(1);
+                let on = phase < step || (phase >= step * 2 && phase < step * 3);
+                led.set_level(if on { Level::High } else { Level::Low });
+            }
+            _ => {
+                // Slow ~1 Hz heartbeat: waiting for keyboard attach.
+                let half_sec_frames = (current_fps as u32 / 2).max(1);
+                if frame_count % half_sec_frames == 0 {
+                    led.toggle();
+                }
+            }
+        }
+
+        watchdog.feed(WATCHDOG_TIMEOUT);
+    }
+}
+
+/// Emits 1 ms USB Full-Speed SOF / Low-Speed EOP keep-alives on the PIO USB bus.
+#[embassy_executor::task]
+async fn pio_usb_idle_task(bus: &'static PioBus<'static, PIO0>) {
+    bus.idle_task().await;
+}
+
+/// Core 1 USB Host task: enumerates the Razer Huntsman, initializes Normal/Custom RGB mode,
+/// polls 1 kHz HID keyboard reports, and streams 90-byte RGB row frames.
+#[embassy_executor::task]
+async fn pio_usb_host_task(
+    mut bus_ctrl: BusController<'static, PioUsbController<'static, 'static, PIO0>>,
+    bus_handle: BusHandle<'static, PioUsbAllocator<'static, 'static, PIO0>>,
+) {
+    loop {
+        update_diag(|d| d.stage = HostStage::Waiting);
+        let speed = bus_ctrl.wait_for_connection().await;
+        info!("PIO-USB device connected at {:?}", speed);
+        update_diag(|d| {
+            d.stage = HostStage::Connected;
+            d.speed = Some(speed);
+            d.vid = 0;
+            d.pid = 0;
+            d.is_huntsman = false;
+            d.ep0_mps = 0;
+            d.hid_iface = 0;
+            d.hid_ep = 0;
+            d.hid_mps = 0;
+            d.init_ok = false;
+            d.connects = d.connects.wrapping_add(1);
+        });
+
+        // Allow RGB/ARM keyboard MCUs time to cold-boot before issuing a clean post-boot USB reset.
+        Timer::after_millis(250).await;
+        bus_ctrl.controller_mut().bus_reset().await;
+
+        let mut cfg_buf = [0u8; 1024];
+        let mut enum_res = None;
+        for attempt in 0..8u8 {
+            if attempt > 0 {
+                let (dp_pad, dm_pad) = read_usb_pad_levels();
+                if dp_pad == dm_pad {
+                    break;
+                }
+                Timer::after_millis(350).await;
+                bus_ctrl.controller_mut().bus_reset().await;
+            }
+            update_diag(|d| d.stage = HostStage::Connected);
+            match bus_handle
+                .enumerate(BusRoute::Direct(speed), &mut cfg_buf)
+                .await
+            {
+                Ok(res) => {
+                    enum_res = Some(res);
+                    break;
+                }
+                Err(e) => {
+                    warn!("PIO-USB enumeration failed (attempt {}): {:?}", attempt, e);
+                    update_diag(|d| {
+                        d.stage = HostStage::EnumFailed;
+                        d.enum_err = d.enum_err.wrapping_add(1);
+                        d.last_err = DiagErr::from_enum_error(&e);
+                    });
+                }
+            }
+        }
+
+        let Some((enum_info, cfg_len)) = enum_res else {
+            Timer::after_millis(250).await;
+            continue;
+        };
+
+        let is_huntsman = enum_info.device_desc.vendor_id == RAZER_VID
+            && is_huntsman_pid(enum_info.device_desc.product_id);
+        info!(
+            "Enumerated VID={:04x} PID={:04x} (Huntsman={})",
+            enum_info.device_desc.vendor_id,
+            enum_info.device_desc.product_id,
+            is_huntsman
+        );
+
+        let hid_info = find_hid(&cfg_buf[..cfg_len]);
+        let hid_iface = hid_info.as_ref().map(|h| h.interface_number).unwrap_or(0);
+        update_diag(|d| {
+            d.enum_ok = d.enum_ok.wrapping_add(1);
+            d.vid = enum_info.device_desc.vendor_id;
+            d.pid = enum_info.device_desc.product_id;
+            d.is_huntsman = is_huntsman;
+            d.ep0_mps = enum_info.device_desc.max_packet_size0;
+            d.hid_iface = hid_iface;
+            d.hid_ep = hid_info.as_ref().map(|h| h.interrupt_in_ep).unwrap_or(0);
+            d.hid_mps = hid_info.as_ref().map(|h| h.interrupt_in_mps).unwrap_or(0);
+            d.init_ok = false;
+        });
+
+        let mut hid = match HidHost::new(&bus_handle, &cfg_buf[..cfg_len], &enum_info) {
+            Ok(h) => h,
+            Err(e) => {
+                warn!("No HID interface on USB device: {:?}", e);
+                update_diag(|d| {
+                    d.stage = HostStage::NoHid;
+                    d.last_err = DiagErr::NoHid;
+                });
+                bus_handle.free_address(enum_info.device_address);
+                Timer::after_millis(250).await;
+                continue;
+            }
+        };
+
+        let _ = hid.set_protocol(PROTOCOL_BOOT).await;
+        let _ = hid.set_idle(0, 0).await;
+
+        let ep0_info = EndpointInfo {
+            addr: EndpointAddress::from_parts(0, UsbDirection::In),
+            ep_type: EndpointType::Control,
+            max_packet_size: enum_info.device_desc.max_packet_size0 as u16,
+            interval_ms: 0,
+        };
+        let mut ctrl_pipe = match bus_handle.alloc_pipe::<pipe::Control, pipe::InOut>(
+            enum_info.device_address,
+            &ep0_info,
+            enum_info.split(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("EP0 pipe alloc failed: {:?}", e);
+                update_diag(|d| {
+                    d.stage = HostStage::EnumFailed;
+                    d.last_err = DiagErr::EnumNoPipe;
+                });
+                bus_handle.free_address(enum_info.device_address);
+                Timer::after_millis(250).await;
+                continue;
+            }
+        };
+        let mut tcfg = TimeoutConfig::default();
+        tcfg.data_timeout = core::time::Duration::from_millis(25);
+        tcfg.no_data_timeout = core::time::Duration::from_millis(25);
+        ctrl_pipe.set_timeout(tcfg);
+
+        let mut razer_setup = set_report_setup_bytes_with_index(SET_REPORT_W_INDEX);
+        let mut razer_rgb_active = false;
+        let mut razer_next_retry = Instant::now();
+
+        if is_huntsman {
+            let init_pkt = build_init_normal_mode();
+            let custom_pkt = build_enable_custom_frame();
+            let mut active_widx = None;
+            for candidate_widx in [SET_REPORT_W_INDEX, 2u16, 0u16] {
+                let setup = set_report_setup_bytes_with_index(candidate_widx);
+                if ctrl_pipe.control_out(&setup, &init_pkt).await.is_ok() {
+                    active_widx = Some(candidate_widx);
+                    razer_setup = setup;
+                    break;
+                }
+            }
+            if let Some(widx) = active_widx {
+                if ctrl_pipe.control_out(&razer_setup, &custom_pkt).await.is_ok() {
+                    razer_rgb_active = true;
+                    update_diag(|d| {
+                        d.init_ok = true;
+                        d.razer_windex = widx;
+                    });
+                } else {
+                    update_diag(|d| {
+                        d.init_ok = false;
+                        d.razer_windex = widx;
+                        d.last_err = DiagErr::CustomFrameErr;
+                    });
+                    razer_next_retry = Instant::now() + Duration::from_secs(2);
+                }
+            } else {
+                warn!("Huntsman init SET_REPORT failed for wIndex 3/2/0");
+                update_diag(|d| {
+                    d.init_ok = false;
+                    d.last_err = DiagErr::InitReportErr;
+                });
+                razer_next_retry = Instant::now() + Duration::from_secs(2);
+            }
+        }
+
+        update_diag(|d| d.stage = HostStage::Running);
+
+        let mut report_buf = [0u8; 64];
+        let mut rgb_err_streak = 0u8;
+        loop {
+            match select3(
+                hid.read(&mut report_buf),
+                RGB_FRAME_SIGNAL.wait(),
+                LED_REPORT_SIGNAL.wait(),
+            )
+            .await
+            {
+                Either3::First(Ok(n)) => {
+                    update_diag(|d| d.reports_in = d.reports_in.wrapping_add(1));
+                    if n >= 8 {
+                        let kbd_report: [u8; 8] = report_buf[..8].try_into().unwrap();
+                        let _ = KEY_REPORT_CHANNEL.try_send(kbd_report);
+                    }
+                }
+                Either3::First(Err(e)) => {
+                    warn!("HID interrupt IN error (disconnected?): {:?}", e);
+                    update_diag(|d| {
+                        d.stage = HostStage::Disconnected;
+                        d.last_err = DiagErr::HidReadErr;
+                    });
+                    break;
+                }
+                Either3::Second(frame) => {
+                    if is_huntsman {
+                        if !razer_rgb_active {
+                            if Instant::now() < razer_next_retry {
+                                continue;
+                            }
+                            let init_pkt = build_init_normal_mode();
+                            let custom_pkt = build_enable_custom_frame();
+                            if ctrl_pipe.control_out(&razer_setup, &init_pkt).await.is_ok()
+                                && ctrl_pipe.control_out(&razer_setup, &custom_pkt).await.is_ok()
+                            {
+                                razer_rgb_active = true;
+                                rgb_err_streak = 0;
+                                update_diag(|d| d.init_ok = true);
+                            } else {
+                                razer_next_retry = Instant::now() + Duration::from_secs(2);
+                                continue;
+                            }
+                        }
+
+                        let mut frame_ok = true;
+                        for row in 0..MATRIX_ROWS {
+                            let pkt = build_custom_frame_row(row as u8, &frame[row]);
+                            if let Err(e) = ctrl_pipe.control_out(&razer_setup, &pkt).await {
+                                warn!("RGB row {} SET_REPORT error: {:?}", row, e);
+                                frame_ok = false;
+                                rgb_err_streak = rgb_err_streak.saturating_add(1);
+                                update_diag(|d| {
+                                    d.rgb_err = d.rgb_err.wrapping_add(1);
+                                    d.last_err = DiagErr::RgbErr;
+                                });
+                                if rgb_err_streak >= 3 {
+                                    // Circuit-break failing RGB writes for 2 s so HID keypress polling stays unblocked.
+                                    razer_rgb_active = false;
+                                    razer_next_retry = Instant::now() + Duration::from_secs(2);
+                                }
+                                break;
+                            }
+                        }
+                        if frame_ok {
+                            rgb_err_streak = 0;
+                            update_diag(|d| d.rgb_ok = d.rgb_ok.wrapping_add(1));
+                        }
+                    }
+                }
+                Either3::Third(leds) => {
+                    let led_setup = SetupPacket::class_interface_out(
+                        0x09, // SET_REPORT
+                        0x0200,
+                        hid_iface as u16,
+                        1,
+                    );
+                    let _ = ctrl_pipe.control_out(&led_setup.to_bytes(), &[leds]).await;
+                }
+            }
+        }
+
+        drop(ctrl_pipe);
+        drop(hid);
+        bus_handle.free_address(enum_info.device_address);
+        update_diag(|d| d.stage = HostStage::Disconnected);
+        Timer::after_millis(200).await;
+    }
+}

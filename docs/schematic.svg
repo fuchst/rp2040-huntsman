@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 420" width="880" height="420" font-family="monospace" font-size="13">
+  <rect width="880" height="420" fill="#0f172a"/>
+
+  <!-- Host PC -->
+  <rect x="24" y="130" width="140" height="140" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="94" y="190" fill="#f8fafc" text-anchor="middle" font-weight="bold">HOST PC</text>
+  <text x="94" y="212" fill="#94a3b8" text-anchor="middle" font-size="11">Standard HID Kbd</text>
+  <text x="94" y="228" fill="#94a3b8" text-anchor="middle" font-size="11">+ USB DFU (2e8a:4226)</text>
+
+  <!-- USB Cable PC <-> Pico -->
+  <line x1="164" y1="200" x2="250" y2="200" stroke="#38bdf8" stroke-width="3"/>
+  <text x="207" y="190" fill="#38bdf8" text-anchor="middle" font-size="11">Micro-USB</text>
+
+  <!-- Raspberry Pi Pico -->
+  <rect x="250" y="55" width="240" height="310" rx="10" fill="#064e3b" stroke="#34d399" stroke-width="2"/>
+  <text x="370" y="85" fill="#ecfdf5" text-anchor="middle" font-weight="bold" font-size="15">Raspberry Pi Pico</text>
+  <text x="370" y="103" fill="#6ee7b7" text-anchor="middle" font-size="11">(RP2040)</text>
+
+  <!-- Micro-USB Port box -->
+  <rect x="250" y="178" width="28" height="44" rx="3" fill="#94a3b8"/>
+  <text x="290" y="204" fill="#d1fae5" font-size="11">USB Dev</text>
+
+  <!-- Pico Pins (Right side) -->
+  <rect x="462" y="118" width="28" height="18" rx="2" fill="#fbbf24"/>
+  <text x="454" y="131" fill="#fef3c7" text-anchor="end" font-size="12">Pin 40 (VBUS)</text>
+
+  <rect x="462" y="168" width="28" height="18" rx="2" fill="#22c55e"/>
+  <text x="454" y="181" fill="#dcfce7" text-anchor="end" font-size="12">Pin 20 (GP15 / D+)</text>
+
+  <rect x="462" y="228" width="28" height="18" rx="2" fill="#f8fafc"/>
+  <text x="454" y="241" fill="#f8fafc" text-anchor="end" font-size="12">Pin 19 (GP14 / D-)</text>
+
+  <rect x="462" y="298" width="28" height="18" rx="2" fill="#64748b"/>
+  <text x="454" y="311" fill="#cbd5e1" text-anchor="end" font-size="12">Pin 18 (GND)</text>
+
+  <!-- Core labels inside Pico -->
+  <rect x="272" y="255" width="145" height="90" rx="5" fill="#022c22" stroke="#10b981" stroke-width="1"/>
+  <text x="282" y="277" fill="#6ee7b7" font-size="11">Core 0: USB HID+DFU</text>
+  <text x="282" y="296" fill="#6ee7b7" font-size="11">        60 FPS RGB</text>
+  <text x="282" y="318" fill="#6ee7b7" font-size="11">Core 1: PIO0 USB</text>
+  <text x="282" y="334" fill="#6ee7b7" font-size="11">        1kHz Host</text>
+
+  <!-- Wiring: VBUS -> 5V -->
+  <line x1="490" y1="127" x2="710" y2="127" stroke="#ef4444" stroke-width="2.5"/>
+  <text x="600" y="119" fill="#fca5a5" text-anchor="middle" font-size="11">5V (Red)</text>
+
+  <!-- Wiring: GP0 -> 22-33R -> D+ -->
+  <line x1="490" y1="177" x2="540" y2="177" stroke="#22c55e" stroke-width="2.5"/>
+  <rect x="540" y="168" width="56" height="18" rx="3" fill="#1e293b" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="568" y="181" fill="#dcfce7" text-anchor="middle" font-size="11">22-33Ω</text>
+  <line x1="596" y1="177" x2="710" y2="177" stroke="#22c55e" stroke-width="2.5"/>
+  <text x="665" y="169" fill="#86efac" text-anchor="middle" font-size="11">D+ (Green)</text>
+
+  <!-- D+ 15k pulldown -->
+  <circle cx="622" cy="177" r="3.5" fill="#22c55e"/>
+  <line x1="622" y1="177" x2="622" y2="196" stroke="#22c55e" stroke-width="1.5"/>
+  <rect x="606" y="196" width="32" height="22" rx="2" fill="#1e293b" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="622" y="211" fill="#e2e8f0" text-anchor="middle" font-size="10">15kΩ</text>
+  <line x1="622" y1="218" x2="622" y2="307" stroke="#64748b" stroke-width="1.5"/>
+  <circle cx="622" cy="307" r="3.5" fill="#94a3b8"/>
+
+  <!-- Wiring: GP1 -> 22-33R -> D- -->
+  <line x1="490" y1="237" x2="540" y2="237" stroke="#e2e8f0" stroke-width="2.5"/>
+  <rect x="540" y="228" width="56" height="18" rx="3" fill="#1e293b" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="568" y="241" fill="#f8fafc" text-anchor="middle" font-size="11">22-33Ω</text>
+  <line x1="596" y1="237" x2="710" y2="237" stroke="#e2e8f0" stroke-width="2.5"/>
+  <text x="665" y="229" fill="#f8fafc" text-anchor="middle" font-size="11">D- (White)</text>
+
+  <!-- D- 15k pulldown -->
+  <circle cx="652" cy="237" r="3.5" fill="#e2e8f0"/>
+  <line x1="652" y1="237" x2="652" y2="256" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="636" y="256" width="32" height="22" rx="2" fill="#1e293b" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="652" y="271" fill="#e2e8f0" text-anchor="middle" font-size="10">15kΩ</text>
+  <line x1="652" y1="278" x2="652" y2="307" stroke="#64748b" stroke-width="1.5"/>
+  <circle cx="652" cy="307" r="3.5" fill="#94a3b8"/>
+
+  <!-- Wiring: GND -->
+  <line x1="490" y1="307" x2="710" y2="307" stroke="#94a3b8" stroke-width="2.5"/>
+  <text x="552" y="325" fill="#cbd5e1" text-anchor="middle" font-size="11">GND (Black)</text>
+
+  <!-- USB-A Female + Razer Huntsman -->
+  <rect x="710" y="95" width="146" height="245" rx="8" fill="#1e293b" stroke="#f97316" stroke-width="2"/>
+  <text x="783" y="132" fill="#fed7aa" text-anchor="middle" font-size="11">USB-A Socket</text>
+  <text x="783" y="185" fill="#f97316" text-anchor="middle" font-weight="bold">RAZER</text>
+  <text x="783" y="205" fill="#f97316" text-anchor="middle" font-weight="bold">HUNTSMAN</text>
+  <text x="783" y="226" fill="#fdba74" text-anchor="middle" font-size="11">RZ03-0252</text>
+  <text x="783" y="244" fill="#94a3b8" text-anchor="middle" font-size="11">1532:0226</text>
+
+  <!-- Port labels -->
+  <text x="718" y="131" fill="#fca5a5" font-size="11">1: VBUS</text>
+  <text x="718" y="181" fill="#86efac" font-size="11">3: D+</text>
+  <text x="718" y="241" fill="#f8fafc" font-size="11">2: D-</text>
+  <text x="718" y="311" fill="#cbd5e1" font-size="11">4: GND</text>
+</svg>
