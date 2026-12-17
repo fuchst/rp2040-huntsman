@@ -161,6 +161,11 @@ static RELEASE_KEYS_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_CONFIGURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_SUSPENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PC_WAKE_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static WAKE_SET_CNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WAKE_ATTEMPTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WAKE_OK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WAKE_ERR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Core 1 -> Core 0 usb_device_task: trigger USB remote wakeup on keypress while suspended.
 static REMOTE_WAKEUP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -422,6 +427,18 @@ impl UsbHandler for ProxyUsbHandler {
             REMOTE_WAKEUP_SIGNAL.reset();
         }
     }
+
+    fn remote_wakeup_enabled(&mut self, enabled: bool) {
+        PC_WAKE_ENABLED.store(enabled, core::sync::atomic::Ordering::Release);
+        if enabled {
+            WAKE_SET_CNT.store(
+                WAKE_SET_CNT
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    .wrapping_add(1),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
 }
 static CDC_STATE: StaticCell<CdcState<'static>> = StaticCell::new();
 static CONFIG_DESC: StaticCell<[u8; 512]> = StaticCell::new();
@@ -640,7 +657,31 @@ async fn usb_device_task(mut usb: UsbDevice<'static, usb::Driver<'static, USB>>)
         match select(usb.wait_resume(), REMOTE_WAKEUP_SIGNAL.wait()).await {
             Either::First(()) => {}
             Either::Second(()) => {
-                let _ = usb.remote_wakeup().await;
+                WAKE_ATTEMPTS.store(
+                    WAKE_ATTEMPTS
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+                if usb.remote_wakeup().await.is_ok() {
+                    WAKE_OK.store(
+                        WAKE_OK
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            .wrapping_add(1),
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                } else {
+                    // embassy-rp's Bus::remote_wakeup() returns Err(Unsupported);
+                    // set RP2040 USBCTRL_REGS.SIE_CTRL.RESUME (bit 12) via atomic SET alias (0x5011_204C).
+                    unsafe { core::ptr::write_volatile(0x5011_204Cu32 as *mut u32, 1 << 12) };
+                    WAKE_OK.store(
+                        WAKE_OK
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            .wrapping_add(1),
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                    Timer::after_millis(200).await;
+                }
             }
         }
     }
@@ -977,6 +1018,15 @@ fn handle_cdc_command(
             out,
             "wire_in: ok={} norep={} nak={} crc={} other={} last=0x{:08x}",
             w.in_ok, w.in_no_reply, w.in_nak, w.in_bad_crc, w.in_other, w.last_in_word
+        );
+        let _ = writeln!(
+            out,
+            "wake: enabled={} set_cnt={} attempts={} ok={} err={}",
+            PC_WAKE_ENABLED.load(core::sync::atomic::Ordering::Relaxed),
+            WAKE_SET_CNT.load(core::sync::atomic::Ordering::Relaxed),
+            WAKE_ATTEMPTS.load(core::sync::atomic::Ordering::Relaxed),
+            WAKE_OK.load(core::sync::atomic::Ordering::Relaxed),
+            WAKE_ERR.load(core::sync::atomic::Ordering::Relaxed),
         );
         return out;
     }
