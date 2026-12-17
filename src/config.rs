@@ -19,6 +19,25 @@ pub const RIPPLE_BAND_MAX: u16 = 2048;
 pub const FPS_MIN: u8 = 10;
 pub const FPS_MAX: u8 = 120;
 
+/// Ripple wavefront falloff curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, defmt::Format)]
+#[repr(u8)]
+pub enum RippleFalloff {
+    Smooth = 0,
+    Linear = 1,
+    Gamma = 2,
+}
+
+impl RippleFalloff {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Linear => "linear",
+            Self::Gamma => "gamma",
+        }
+    }
+}
+
 /// Onboard LED (`GP25`) behavior mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, defmt::Format)]
 #[repr(u8)]
@@ -59,6 +78,8 @@ pub struct EffectConfig {
     pub fps: u8,
     /// Onboard LED (`GP25`) mode (`off`, `on`, or `status`).
     pub led: LedMode,
+    /// Ripple wavefront falloff curve (`smooth`, `linear`, or `gamma`).
+    pub ripple_falloff: RippleFalloff,
 }
 
 impl Default for EffectConfig {
@@ -68,11 +89,12 @@ impl Default for EffectConfig {
             flash: [255, 85, 0],
             ripple: [110, 35, 0],
             flash_decay: 955,
-            ripple_decay: 985,
-            ripple_speed: 64,
+            ripple_decay: 990,
+            ripple_speed: 16,
             ripple_band: 480,
-            fps: 60,
+            fps: 10,
             led: LedMode::Status,
+            ripple_falloff: RippleFalloff::Smooth,
         }
     }
 }
@@ -146,6 +168,9 @@ impl EffectConfig {
             "led" => {
                 next.led = parse_led_mode(value)?;
             }
+            "ripple_falloff" => {
+                next.ripple_falloff = parse_ripple_falloff(value)?;
+            }
             _ => return Err("unknown key (try 'help')"),
         }
 
@@ -192,7 +217,12 @@ impl EffectConfig {
             self.ripple_band, RIPPLE_BAND_MIN, RIPPLE_BAND_MAX
         )?;
         writeln!(out, "fps={} ({}..={})", self.fps, FPS_MIN, FPS_MAX)?;
-        writeln!(out, "led={} (off|on|status)", self.led.as_str())
+        writeln!(out, "led={} (off|on|status)", self.led.as_str())?;
+        writeln!(
+            out,
+            "ripple_falloff={} (smooth|linear|gamma)",
+            self.ripple_falloff.as_str()
+        )
     }
 
     /// Serialize to a 256-byte flash record with header and FNV-1a checksum.
@@ -209,6 +239,7 @@ impl EffectConfig {
         buf[20..22].copy_from_slice(&self.ripple_band.to_le_bytes());
         buf[22] = self.fps;
         buf[23] = self.led as u8;
+        buf[24] = self.ripple_falloff as u8;
 
         let crc = fnv1a_32(&buf[..252]);
         buf[252..256].copy_from_slice(&crc.to_le_bytes());
@@ -231,6 +262,12 @@ impl EffectConfig {
             2 => LedMode::On,
             _ => return None,
         };
+        let ripple_falloff = match buf[24] {
+            0 => RippleFalloff::Smooth,
+            1 => RippleFalloff::Linear,
+            2 => RippleFalloff::Gamma,
+            _ => return None,
+        };
 
         let cfg = Self {
             base: [buf[5], buf[6], buf[7]],
@@ -242,6 +279,7 @@ impl EffectConfig {
             ripple_band: u16::from_le_bytes([buf[20], buf[21]]),
             fps: buf[22],
             led,
+            ripple_falloff,
         };
         cfg.validate().ok()?;
         Some(cfg)
@@ -322,6 +360,18 @@ fn parse_u16_range(s: &str, min: u16, max: u16, err: &'static str) -> Result<u16
         return Err(err);
     }
     Ok(v)
+}
+
+fn parse_ripple_falloff(s: &str) -> Result<RippleFalloff, &'static str> {
+    if s.eq_ignore_ascii_case("smooth") {
+        Ok(RippleFalloff::Smooth)
+    } else if s.eq_ignore_ascii_case("linear") {
+        Ok(RippleFalloff::Linear)
+    } else if s.eq_ignore_ascii_case("gamma") {
+        Ok(RippleFalloff::Gamma)
+    } else {
+        Err("ripple_falloff must be smooth, linear, or gamma")
+    }
 }
 
 fn parse_led_mode(s: &str) -> Result<LedMode, &'static str> {
