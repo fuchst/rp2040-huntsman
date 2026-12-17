@@ -4,6 +4,7 @@
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 UF2_MAGIC_START0 = 0x0A324655
 UF2_MAGIC_START1 = 0x9E5D5157
@@ -94,6 +95,27 @@ def encode_contiguous_uf2(boot_addr: int, boot_bin: bytes, app_addr: int, app_bi
     return bytes(out)
 
 
+def append_dfu_suffix(
+    payload: bytes,
+    vid: int = 0x2E8A,
+    pid: int = 0x4226,
+    bcd_device: int = 0xFFFF,
+) -> bytes:
+    """Append a 16-byte USB DFU 1.1 suffix (stripped by dfu-util before upload)."""
+    # USB DFU 1.1 spec section 4.1.2: CRC-32 with initial 0xFFFFFFFF and no final XOR.
+    suffix_head = struct.pack(
+        "<HHHH3sB",
+        bcd_device,
+        pid,
+        vid,
+        0x0100,
+        b"UFD",
+        16,
+    )
+    crc = (~zlib.crc32(payload + suffix_head)) & 0xFFFFFFFF
+    return payload + suffix_head + struct.pack("<I", crc)
+
+
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     boot_elf = root / "bootloader/target/thumbv6m-none-eabi/release/bootloader"
@@ -114,14 +136,15 @@ def main() -> int:
     bin_path = out_dir / "app.bin"
 
     uf2_bytes = encode_contiguous_uf2(boot_addr, boot_bin, app_addr, app_bin)
+    dfu_bytes = append_dfu_suffix(app_bin)
     uf2_path.write_bytes(uf2_bytes)
-    bin_path.write_bytes(app_bin)
+    bin_path.write_bytes(dfu_bytes)
 
     print(
         f"wrote {uf2_path} ({len(uf2_bytes) // 512} UF2 blocks: "
         f"boot 0x{boot_addr:08x}+{len(boot_bin)}, app 0x{app_addr:08x}+{len(app_bin)})"
     )
-    print(f"wrote {bin_path} ({len(app_bin)} bytes for dfu-util)")
+    print(f"wrote {bin_path} ({len(dfu_bytes)} bytes with DFU suffix for dfu-util)")
     return 0
 
 

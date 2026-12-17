@@ -3,6 +3,7 @@
 
 mod config;
 mod effect;
+mod hid_consumer;
 mod ram_flash;
 mod razer_protocol;
 
@@ -46,7 +47,7 @@ use defmt_rtt as _;
 use embassy_boot_rp::{BlockingFirmwareUpdater, FirmwareUpdaterConfig};
 use embassy_embedded_hal::flash::partition::BlockingPartition;
 use embassy_executor::{Executor, Spawner};
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_rp::clocks::ClockConfig;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::interrupt::typelevel::{
@@ -93,6 +94,9 @@ use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
 
 use crate::config::{EffectConfig, LedMode, config_flash_offset};
 use crate::effect::ReactiveMatrix;
+use crate::hid_consumer::{
+    CONSUMER_REPORT_DESC, ConsumerReportSpec, find_extra_hid_interfaces, parse_consumer_report_spec,
+};
 use crate::ram_flash::RamFlash;
 use crate::razer_protocol::{
     MATRIX_COLS, MATRIX_ROWS, RAZER_VID, SET_REPORT_W_INDEX, build_custom_frame_row,
@@ -139,6 +143,8 @@ unsafe impl Binding<Pio0Irq0, pio::InterruptHandler<PIO0>> for RamIrqs {}
 
 /// Core 1 -> Core 0: raw 8-byte HID boot keyboard reports for immediate forwarding to PC.
 static KEY_REPORT_CHANNEL: Channel<CriticalSectionRawMutex, [u8; 8], 16> = Channel::new();
+/// Core 1 -> Core 0: 2-byte LE USB HID Consumer Control usage reports (multimedia keys).
+static MEDIA_REPORT_CHANNEL: Channel<CriticalSectionRawMutex, [u8; 2], 16> = Channel::new();
 /// Core 0 HID / serial -> Core 0 effect engine: key trigger coordinates `(row, col)`.
 static KEY_EVENT_CHANNEL: Channel<CriticalSectionRawMutex, (u8, u8), 32> = Channel::new();
 /// Core 0 effect engine -> Core 1 PIO-USB host: latest rendered 6x22 RGB matrix.
@@ -269,6 +275,9 @@ struct HostDiag {
     hid_iface: u8,
     hid_ep: u8,
     hid_mps: u16,
+    media_iface: u8,
+    media_ep: u8,
+    media_rid: i16,
     ep0_mps: u8,
     razer_windex: u16,
     connects: u32,
@@ -276,6 +285,8 @@ struct HostDiag {
     enum_err: u32,
     reports_in: u32,
     reports_sent: u32,
+    media_in: u32,
+    media_sent: u32,
     init_ok: bool,
     rgb_ok: u32,
     rgb_err: u32,
@@ -293,6 +304,9 @@ impl HostDiag {
             hid_iface: 0,
             hid_ep: 0,
             hid_mps: 0,
+            media_iface: 0xFF,
+            media_ep: 0,
+            media_rid: -1,
             ep0_mps: 0,
             razer_windex: SET_REPORT_W_INDEX,
             connects: 0,
@@ -300,6 +314,8 @@ impl HostDiag {
             enum_err: 0,
             reports_in: 0,
             reports_sent: 0,
+            media_in: 0,
+            media_sent: 0,
             init_ok: false,
             rgb_ok: 0,
             rgb_err: 0,
@@ -349,6 +365,7 @@ static DFU_ALIGNED: StaticCell<[u8; 1]> = StaticCell::new();
 static DFU_STATE: StaticCell<DfuState<CleanDfuHandler<'static>>> = StaticCell::new();
 
 static HID_STATE: StaticCell<HidState<'static>> = StaticCell::new();
+static MEDIA_HID_STATE: StaticCell<HidState<'static>> = StaticCell::new();
 static HID_REQ_HANDLER: StaticCell<ProxyHidRequestHandler> = StaticCell::new();
 static CDC_STATE: StaticCell<CdcState<'static>> = StaticCell::new();
 static CONFIG_DESC: StaticCell<[u8; 512]> = StaticCell::new();
@@ -491,6 +508,17 @@ fn main() -> ! {
     let hid = HidReaderWriter::<_, 1, 8>::new(&mut builder, hid_state, hid_config);
     let (hid_reader, hid_writer) = hid.split();
 
+    let media_hid_state = MEDIA_HID_STATE.init(HidState::new());
+    let media_hid_config = HidConfig {
+        report_descriptor: CONSUMER_REPORT_DESC,
+        request_handler: None,
+        poll_ms: 1,
+        max_packet_size: 2,
+        hid_subclass: HidSubclass::No,
+        hid_boot_protocol: HidBootProtocol::None,
+    };
+    let media_writer = HidWriter::<_, 2>::new(&mut builder, media_hid_state, media_hid_config);
+
     let dfu_updater = BlockingFirmwareUpdater::new(
         FirmwareUpdaterConfig::from_linkerfile_blocking(flash_mutex, flash_mutex),
         DFU_ALIGNED.init([0; 1]),
@@ -516,6 +544,7 @@ fn main() -> ! {
         spawner.spawn(usb_device_task(usb_dev).unwrap());
         spawner.spawn(dfu_reset_task().unwrap());
         spawner.spawn(hid_forward_task(hid_writer).unwrap());
+        spawner.spawn(media_forward_task(media_writer).unwrap());
         spawner.spawn(hid_out_task(hid_reader).unwrap());
         spawner.spawn(cdc_serial_task(cdc, flash_mutex, initial_config).unwrap());
         spawner.spawn(rgb_effect_task(watchdog, led, initial_config).unwrap());
@@ -560,6 +589,8 @@ async fn dfu_reset_task() {
     Timer::after_millis(80).await;
     DFU_REBOOTING.store(true, core::sync::atomic::Ordering::Release);
     while KEY_REPORT_CHANNEL.try_receive().is_ok() {}
+    while MEDIA_REPORT_CHANNEL.try_receive().is_ok() {}
+    let _ = MEDIA_REPORT_CHANNEL.try_send([0, 0]);
     RELEASE_KEYS_SIGNAL.signal(());
     Timer::after_millis(25).await;
     cortex_m::peripheral::SCB::sys_reset();
@@ -620,6 +651,24 @@ async fn hid_forward_task(mut writer: HidWriter<'static, usb::Driver<'static, US
             }
         }
         prev_keys = curr_keys;
+    }
+}
+
+/// Forwards 2-byte Consumer Control (multimedia key) reports from Core 1 to the host PC.
+#[embassy_executor::task]
+async fn media_forward_task(mut writer: HidWriter<'static, usb::Driver<'static, USB>, 2>) {
+    writer.ready().await;
+    loop {
+        let report = MEDIA_REPORT_CHANNEL.receive().await;
+        if DFU_REBOOTING.load(core::sync::atomic::Ordering::Acquire) && report != [0, 0] {
+            continue;
+        }
+        if let Err(e) = writer.write(&report).await {
+            warn!("USB Media HID IN write failed: {:?}", e);
+            writer.ready().await;
+        } else {
+            update_diag(|d| d.media_sent = d.media_sent.wrapping_add(1));
+        }
     }
 }
 
@@ -755,8 +804,17 @@ fn handle_cdc_command(
         );
         let _ = writeln!(
             out,
-            "counts: conn={} enum_ok={} enum_err={} hid_in={} hid_pc={}",
-            diag.connects, diag.enum_ok, diag.enum_err, diag.reports_in, diag.reports_sent
+            "counts: conn={} enum_ok={} enum_err={} hid_in={} hid_pc={} media_if={} media_ep=0x{:02x} rid={} media_in={} media_pc={}",
+            diag.connects,
+            diag.enum_ok,
+            diag.enum_err,
+            diag.reports_in,
+            diag.reports_sent,
+            diag.media_iface,
+            diag.media_ep,
+            diag.media_rid,
+            diag.media_in,
+            diag.media_sent
         );
         let _ = writeln!(
             out,
@@ -986,6 +1044,9 @@ async fn pio_usb_host_task(
             d.hid_iface = 0;
             d.hid_ep = 0;
             d.hid_mps = 0;
+            d.media_iface = 0xFF;
+            d.media_ep = 0;
+            d.media_rid = -1;
             d.init_ok = false;
             d.connects = d.connects.wrapping_add(1);
         });
@@ -1098,6 +1159,44 @@ async fn pio_usb_host_task(
         tcfg.no_data_timeout = core::time::Duration::from_millis(25);
         ctrl_pipe.set_timeout(tcfg);
 
+        // Discover any secondary HID interface carrying Consumer Control (multimedia keys).
+        let mut media_pipe = None;
+        let mut media_spec: Option<ConsumerReportSpec> = None;
+        let (extra_hids, extra_count) = find_extra_hid_interfaces(&cfg_buf[..cfg_len], hid_iface);
+        let mut desc_buf = [0u8; 256];
+        for extra in extra_hids[..extra_count].iter().flatten() {
+            let get_desc = [
+                0x81,
+                0x06,
+                0x00,
+                0x22,
+                extra.iface_num,
+                0x00,
+                (desc_buf.len() & 0xFF) as u8,
+                (desc_buf.len() >> 8) as u8,
+            ];
+            if let Ok(n) = ctrl_pipe.control_in(&get_desc, &mut desc_buf).await {
+                if let Some(spec) = parse_consumer_report_spec(&desc_buf[..n]) {
+                    if let Ok(pipe) = bus_handle.alloc_pipe::<pipe::Interrupt, pipe::In>(
+                        enum_info.device_address,
+                        &extra.ep,
+                        enum_info.split(),
+                    ) {
+                        let set_idle = SetupPacket::class_interface_out(0x0A, 0, extra.iface_num as u16, 0);
+                        let _ = ctrl_pipe.control_out(&set_idle.to_bytes(), &[]).await;
+                        media_pipe = Some(pipe);
+                        media_spec = Some(spec);
+                        update_diag(|d| {
+                            d.media_iface = extra.iface_num;
+                            d.media_ep = extra.ep.addr.into();
+                            d.media_rid = spec.report_id.map(|r| r as i16).unwrap_or(-1);
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut razer_setup = set_report_setup_bytes_with_index(SET_REPORT_W_INDEX);
         let mut razer_rgb_active = false;
         let mut razer_next_retry = Instant::now();
@@ -1142,23 +1241,31 @@ async fn pio_usb_host_task(
         update_diag(|d| d.stage = HostStage::Running);
 
         let mut report_buf = [0u8; 64];
+        let mut media_buf = [0u8; 64];
         let mut rgb_err_streak = 0u8;
         loop {
-            match select3(
+            let media_fut = async {
+                match media_pipe.as_mut() {
+                    Some(p) => p.request_in(&mut media_buf).await,
+                    None => core::future::pending().await,
+                }
+            };
+            match select4(
                 hid.read(&mut report_buf),
+                media_fut,
                 RGB_FRAME_SIGNAL.wait(),
                 LED_REPORT_SIGNAL.wait(),
             )
             .await
             {
-                Either3::First(Ok(n)) => {
+                Either4::First(Ok(n)) => {
                     update_diag(|d| d.reports_in = d.reports_in.wrapping_add(1));
                     if n >= 8 {
                         let kbd_report: [u8; 8] = report_buf[..8].try_into().unwrap();
                         let _ = KEY_REPORT_CHANNEL.try_send(kbd_report);
                     }
                 }
-                Either3::First(Err(e)) => {
+                Either4::First(Err(e)) => {
                     warn!("HID interrupt IN error (disconnected?): {:?}", e);
                     update_diag(|d| {
                         d.stage = HostStage::Disconnected;
@@ -1166,7 +1273,19 @@ async fn pio_usb_host_task(
                     });
                     break;
                 }
-                Either3::Second(frame) => {
+                Either4::Second(Ok(n)) => {
+                    if let Some(spec) = media_spec {
+                        if let Some(usage) = spec.extract_usage(&media_buf[..n]) {
+                            update_diag(|d| d.media_in = d.media_in.wrapping_add(1));
+                            let _ = MEDIA_REPORT_CHANNEL.try_send(usage);
+                        }
+                    }
+                }
+                Either4::Second(Err(e)) => {
+                    warn!("Media HID interrupt IN error: {:?}", e);
+                    media_pipe = None;
+                }
+                Either4::Third(frame) => {
                     if is_huntsman {
                         if !razer_rgb_active {
                             if Instant::now() < razer_next_retry {
@@ -1211,7 +1330,7 @@ async fn pio_usb_host_task(
                         }
                     }
                 }
-                Either3::Third(leds) => {
+                Either4::Fourth(leds) => {
                     let led_setup = SetupPacket::class_interface_out(
                         0x09, // SET_REPORT
                         0x0200,
@@ -1223,6 +1342,7 @@ async fn pio_usb_host_task(
             }
         }
 
+        drop(media_pipe);
         drop(ctrl_pipe);
         drop(hid);
         bus_handle.free_address(enum_info.device_address);
