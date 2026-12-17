@@ -759,8 +759,13 @@ fn handle_cdc_command(
     if line == "help" {
         let _ = writeln!(
             out,
-            "Commands:\r\n  status            (USB host, GPIO D+/D-, HID/RGB counters)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  led <mode>        (off, on, status)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120), led (off|on|status)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
+            "Commands:\r\n  status            (USB host, GPIO D+/D-, HID/RGB counters)\r\n  version           (firmware git version)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  led <mode>        (off, on, status)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120), led (off|on|status)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
         );
+        return out;
+    }
+
+    if line == "version" {
+        let _ = writeln!(out, "version: {}", env!("FW_VERSION"));
         return out;
     }
 
