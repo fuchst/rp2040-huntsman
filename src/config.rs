@@ -171,6 +171,24 @@ impl EffectConfig {
             "ripple_falloff" => {
                 next.ripple_falloff = parse_ripple_falloff(value)?;
             }
+            "flash_ms" => {
+                let ms = parse_u32_range(value, 150, 26500, "flash_ms must be 150..=26500")?;
+                next.flash_decay = ms_to_decay(ms, LN_FLASH_RATIO);
+            }
+            "ripple_ms" => {
+                let ms = parse_u32_range(value, 150, 23600, "ripple_ms must be 150..=23600")?;
+                next.ripple_decay = ms_to_decay(ms, LN_RIPPLE_RATIO);
+            }
+            "speed" => {
+                let tenths = parse_tenths_range(value, 38, 2400, "speed must be 3.8..=240.0 keys/s")?;
+                let raw = ((tenths * 256 + 300) / 600).clamp(RIPPLE_SPEED_MIN as u32, RIPPLE_SPEED_MAX as u32);
+                next.ripple_speed = raw as u16;
+            }
+            "width" => {
+                let tenths = parse_tenths_range(value, 5, 160, "width must be 0.5..=16.0 keys")?;
+                let raw = ((tenths * 128 + 5) / 10).clamp(RIPPLE_BAND_MIN as u32, RIPPLE_BAND_MAX as u32);
+                next.ripple_band = raw as u16;
+            }
             _ => return Err("unknown key (try 'help')"),
         }
 
@@ -196,25 +214,34 @@ impl EffectConfig {
             "ripple={},{},{} (R,G,B or #RRGGBB)",
             self.ripple[0], self.ripple[1], self.ripple[2]
         )?;
+        let flash_ms = decay_to_ms(self.flash_decay, LN_FLASH_RATIO);
+        let ripple_ms = decay_to_ms(self.ripple_decay, LN_RIPPLE_RATIO);
+        let speed_tenths = (self.ripple_speed as u32 * 600 + 128) / 256;
+        let width_tenths = (self.ripple_band as u32 * 10 + 64) / 128;
+
         writeln!(
             out,
-            "flash_decay={} ({}..={})",
-            self.flash_decay, FLASH_DECAY_MIN, FLASH_DECAY_MAX
+            "flash_ms={} (150..=26500 ms, raw={})",
+            flash_ms, self.flash_decay
         )?;
         writeln!(
             out,
-            "ripple_decay={} ({}..={})",
-            self.ripple_decay, RIPPLE_DECAY_MIN, RIPPLE_DECAY_MAX
+            "ripple_ms={} (150..=23600 ms, raw={})",
+            ripple_ms, self.ripple_decay
         )?;
         writeln!(
             out,
-            "ripple_speed={} ({}..={})",
-            self.ripple_speed, RIPPLE_SPEED_MIN, RIPPLE_SPEED_MAX
+            "speed={}.{} (3.8..=240.0 keys/s, raw={})",
+            speed_tenths / 10,
+            speed_tenths % 10,
+            self.ripple_speed
         )?;
         writeln!(
             out,
-            "ripple_band={} ({}..={})",
-            self.ripple_band, RIPPLE_BAND_MIN, RIPPLE_BAND_MAX
+            "width={}.{} (0.5..=16.0 keys, raw={})",
+            width_tenths / 10,
+            width_tenths % 10,
+            self.ripple_band
         )?;
         writeln!(out, "fps={} ({}..={})", self.fps, FPS_MIN, FPS_MAX)?;
         writeln!(out, "led={} (off|on|status)", self.led.as_str())?;
@@ -384,6 +411,81 @@ fn parse_led_mode(s: &str) -> Result<LedMode, &'static str> {
     } else {
         Err("led must be off, on, or status")
     }
+}
+
+fn parse_u32_range(s: &str, min: u32, max: u32, err: &'static str) -> Result<u32, &'static str> {
+    let v = s.parse::<u32>().map_err(|_| err)?;
+    if !(min..=max).contains(&v) {
+        return Err(err);
+    }
+    Ok(v)
+}
+
+/// Parse an unsigned decimal like `"3.8"` or `"5"` into integer tenths (`38`, `50`).
+fn parse_tenths_range(s: &str, min: u32, max: u32, err: &'static str) -> Result<u32, &'static str> {
+    let (whole_s, frac_s) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    let whole = whole_s.parse::<u32>().map_err(|_| err)?;
+    let frac = if frac_s.is_empty() {
+        0
+    } else {
+        let first = frac_s.as_bytes()[0];
+        if !first.is_ascii_digit() {
+            return Err(err);
+        }
+        (first - b'0') as u32
+    };
+    let tenths = whole.saturating_mul(10).saturating_add(frac);
+    if !(min..=max).contains(&tenths) {
+        return Err(err);
+    }
+    Ok(tenths)
+}
+
+fn ln_approx(m: f32) -> f32 {
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    2.0 * u * (1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 / 7.0)))
+}
+
+fn exp_approx(y: f32) -> f32 {
+    const LN2: f32 = core::f32::consts::LN_2;
+    let k_f = y / LN2;
+    let k = if k_f >= 0.0 {
+        (k_f + 0.5) as i32
+    } else {
+        (k_f - 0.5) as i32
+    };
+    let r = y - (k as f32) * LN2;
+    let mut scale = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r / 120.0))));
+    if k < 0 {
+        for _ in 0..(-k) {
+            scale *= 0.5;
+        }
+    } else if k > 0 {
+        for _ in 0..k {
+            scale *= 2.0;
+        }
+    }
+    scale
+}
+
+const LN_FLASH_RATIO: f32 = 9.0 * core::f32::consts::LN_2; // ln(4096 / 8)
+const LN_RIPPLE_RATIO: f32 = 8.0 * core::f32::consts::LN_2; // ln(4096 / 16)
+
+fn decay_to_ms(decay: u16, ln_ratio: f32) -> u32 {
+    let m = (decay as f32) / 1024.0;
+    let frames = ln_ratio / (-ln_approx(m));
+    ((frames * (1000.0 / 60.0)) + 0.5) as u32
+}
+
+fn ms_to_decay(ms: u32, ln_ratio: f32) -> u16 {
+    let frames = (ms as f32) * 0.06;
+    let y = -ln_ratio / frames;
+    let raw = (exp_approx(y) * 1024.0 + 0.5) as i32;
+    raw.clamp(FLASH_DECAY_MIN as i32, FLASH_DECAY_MAX as i32) as u16
 }
 
 fn parse_u8_range(s: &str, min: u8, max: u8, err: &'static str) -> Result<u8, &'static str> {

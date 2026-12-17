@@ -778,13 +778,14 @@ fn handle_cdc_command(
                 "  test                trigger center ripple\r\n",
                 "Keys:\r\n",
                 "  base|flash|ripple   R,G,B or #RRGGBB\r\n",
-                "  flash_decay         500..=1020\r\n",
-                "  ripple_decay        500..=1020\r\n",
-                "  ripple_speed        16..=1024\r\n",
-                "  ripple_band         64..=2048\r\n",
+                "  flash_ms            150..=26500 (fade ms)\r\n",
+                "  ripple_ms           150..=23600 (fade ms)\r\n",
+                "  speed               3.8..=240.0 (keys/s)\r\n",
+                "  width               0.5..=16.0 (keys wide)\r\n",
                 "  ripple_falloff      smooth | linear | gamma\r\n",
                 "  fps                 10..=120\r\n",
-                "  led                 off | on | status"
+                "  led                 off | on | status\r\n",
+                "  (raw keys: flash_decay, ripple_decay, ripple_speed, ripple_band)"
             )
         );
         return out;
