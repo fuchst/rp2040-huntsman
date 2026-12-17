@@ -118,6 +118,7 @@ version                       # print firmware version (git describe --always --
 show                          # print all active effect parameters
 set <key> <val>               # or <key>=<val>; live-preview immediately (e.g. set ripple_speed 48)
 led [<off|on|status>]         # get or set onboard LED mode (also via 'set led <mode>')
+rgb [<on|off|toggle>]         # get or set keyboard RGB LEDs (or tap Fn 3x to turn off; next keypress wakes)
 save                          # persist active settings to CONFIG flash (0x101E9000, survives DFU)
 reset                         # restore firmware defaults in RAM (run 'save' to persist)
 test                          # trigger a synthetic ripple from key coordinate (2, 7)

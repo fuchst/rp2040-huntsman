@@ -161,6 +161,7 @@ static RELEASE_KEYS_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_CONFIGURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_SUSPENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static USER_LEDS_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_WAKE_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static WAKE_SET_CNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static WAKE_ATTEMPTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -884,6 +885,7 @@ fn handle_cdc_command(
                 "  show                active parameters\r\n",
                 "  set <key> <val>     set parameter (or <key>=<val>)\r\n",
                 "  led <mode>          onboard LED: off | on | status\r\n",
+                "  rgb [on|off|toggle] keyboard LEDs (or tap Fn 3x to turn off)\r\n",
                 "  save                persist settings to flash\r\n",
                 "  reset               load defaults (not saved)\r\n",
                 "  test                trigger center ripple\r\n",
@@ -937,7 +939,13 @@ fn handle_cdc_command(
             diag.rgb_err,
             diag.last_err.as_str()
         );
-        let _ = writeln!(out, "led: {}", live_cfg.led.as_str());
+        let rgb_off = USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire);
+        let _ = writeln!(
+            out,
+            "led: {} | rgb: {}",
+            live_cfg.led.as_str(),
+            if rgb_off { "off" } else { "on" }
+        );
         return out;
     }
 
@@ -1049,6 +1057,32 @@ fn handle_cdc_command(
             }
             Err(e) => {
                 let _ = writeln!(out, "ERR: {}", e);
+            }
+        }
+        return out;
+    }
+
+    if line == "rgb" {
+        let off = USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire);
+        let _ = writeln!(out, "rgb={}", if off { "off" } else { "on" });
+        return out;
+    }
+
+    if let Some(mode) = line.strip_prefix("rgb ") {
+        let val = mode.trim();
+        let next_off = match val {
+            "off" => Some(true),
+            "on" => Some(false),
+            "toggle" => Some(!USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire)),
+            _ => None,
+        };
+        match next_off {
+            Some(off) => {
+                USER_LEDS_OFF.store(off, core::sync::atomic::Ordering::Release);
+                let _ = writeln!(out, "OK: rgb={}", if off { "off" } else { "on" });
+            }
+            None => {
+                let _ = writeln!(out, "ERR: rgb must be on, off, or toggle");
             }
         }
         return out;
@@ -1169,11 +1203,15 @@ async fn rgb_effect_task(
         }
 
         let host_active = pc_host_active();
+        let user_off = USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire);
         if !host_active || !prev_host_active {
             while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
             for slot in HELD_KEY_MASK.iter() {
                 slot.store(0, core::sync::atomic::Ordering::Relaxed);
             }
+            matrix.clear();
+        } else if user_off {
+            while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
             matrix.clear();
         }
         prev_host_active = host_active;
@@ -1409,6 +1447,9 @@ async fn pio_usb_host_task(
         let mut razer_rgb_active = false;
         let mut razer_next_retry = Instant::now();
         let mut fn_held = false;
+        let mut fn_combo_used = false;
+        let mut fn_tap_count = 0u8;
+        let mut fn_tap_deadline = Instant::now();
         let mut fn_resume_at = Instant::now();
         let mut host_leds_off = false;
         let mut last_sent_frame: Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> = None;
@@ -1477,12 +1518,23 @@ async fn pio_usb_host_task(
                 Either4::First(Ok(n)) => {
                     update_diag(|d| d.reports_in = d.reports_in.wrapping_add(1));
                     if n >= 8 {
+                        let key_pressed =
+                            report_buf[0] != 0 || report_buf[2..8].iter().any(|&k| k > 0x03);
+                        if key_pressed {
+                            if fn_held {
+                                fn_combo_used = true;
+                            }
+                            fn_tap_count = 0;
+                        }
                         if pc_host_active() {
+                            if key_pressed
+                                && USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire)
+                            {
+                                USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
+                            }
                             let kbd_report: [u8; 8] = report_buf[..8].try_into().unwrap();
                             let _ = KEY_REPORT_CHANNEL.try_send(kbd_report);
-                        } else if report_buf[0] != 0
-                            || report_buf[2..8].iter().any(|&k| k > 0x03)
-                        {
+                        } else if key_pressed {
                             REMOTE_WAKEUP_SIGNAL.signal(());
                         }
                     }
@@ -1500,7 +1552,20 @@ async fn pio_usb_host_task(
                     if let Some(spec) = media_spec {
                         if let Some(usage) = spec.extract_usage(&media_buf[..n]) {
                             update_diag(|d| d.media_in = d.media_in.wrapping_add(1));
+                            let media_pressed = usage != [0, 0];
+                            if media_pressed {
+                                if fn_held {
+                                    fn_combo_used = true;
+                                }
+                                fn_tap_count = 0;
+                            }
                             if pc_host_active() {
+                                if media_pressed
+                                    && USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire)
+                                {
+                                    USER_LEDS_OFF
+                                        .store(false, core::sync::atomic::Ordering::Release);
+                                }
                                 let _ = MEDIA_REPORT_CHANNEL.try_send(usage);
                             }
                             handled = true;
@@ -1510,11 +1575,38 @@ async fn pio_usb_host_task(
                         if is_huntsman && n >= 2 && media_buf[0] == 0x04 {
                             let held = media_buf[1..n].iter().any(|&b| b != 0);
                             if held {
-                                fn_held = true;
+                                if !fn_held {
+                                    fn_held = true;
+                                    fn_combo_used = false;
+                                    if pc_host_active()
+                                        && USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire)
+                                    {
+                                        USER_LEDS_OFF
+                                            .store(false, core::sync::atomic::Ordering::Release);
+                                        fn_combo_used = true;
+                                    }
+                                }
                             } else if fn_held {
                                 fn_held = false;
                                 fn_resume_at = Instant::now() + Duration::from_millis(150);
                                 last_sent_frame = None;
+                                if !fn_combo_used
+                                    && pc_host_active()
+                                    && !USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire)
+                                {
+                                    let now = Instant::now();
+                                    if fn_tap_count == 0 || now > fn_tap_deadline {
+                                        fn_tap_count = 1;
+                                    } else {
+                                        fn_tap_count = fn_tap_count.saturating_add(1);
+                                    }
+                                    fn_tap_deadline = now + Duration::from_millis(1200);
+                                    if fn_tap_count >= 3 {
+                                        fn_tap_count = 0;
+                                        USER_LEDS_OFF
+                                            .store(true, core::sync::atomic::Ordering::Release);
+                                    }
+                                }
                             }
                         }
                         update_diag(|d| {
@@ -1550,6 +1642,9 @@ async fn pio_usb_host_task(
                     }
 
                     if is_huntsman {
+                        if fn_held || Instant::now() < fn_resume_at {
+                            continue;
+                        }
                         if !pc_host_active() {
                             if !host_leds_off && razer_rgb_active {
                                 let off_pkt = build_disable_custom_frame();
@@ -1568,9 +1663,6 @@ async fn pio_usb_host_task(
                             } else {
                                 continue;
                             }
-                        }
-                        if fn_held || Instant::now() < fn_resume_at {
-                            continue;
                         }
                         if !razer_rgb_active {
                             last_sent_frame = None;
@@ -1591,7 +1683,16 @@ async fn pio_usb_host_task(
                             }
                         }
 
-                        if last_sent_frame.as_ref() == Some(&frame) {
+                        const BLACK_FRAME: [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] =
+                            [[[0; 3]; MATRIX_COLS]; MATRIX_ROWS];
+                        let target_frame =
+                            if USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire) {
+                                &BLACK_FRAME
+                            } else {
+                                &frame
+                            };
+
+                        if last_sent_frame.as_ref() == Some(target_frame) {
                             continue;
                         }
 
@@ -1599,11 +1700,11 @@ async fn pio_usb_host_task(
                         for row in 0..MATRIX_ROWS {
                             if last_sent_frame
                                 .as_ref()
-                                .is_some_and(|prev| prev[row] == frame[row])
+                                .is_some_and(|prev| prev[row] == target_frame[row])
                             {
                                 continue;
                             }
-                            let pkt = build_custom_frame_row(row as u8, &frame[row]);
+                            let pkt = build_custom_frame_row(row as u8, &target_frame[row]);
                             if let Err(e) = ctrl_pipe.control_out(&razer_setup, &pkt).await {
                                 warn!("RGB row {} SET_REPORT error: {:?}", row, e);
                                 frame_ok = false;
@@ -1622,7 +1723,7 @@ async fn pio_usb_host_task(
                             }
                         }
                         if frame_ok {
-                            last_sent_frame = Some(frame);
+                            last_sent_frame = Some(*target_frame);
                             rgb_err_streak = 0;
                             update_diag(|d| d.rgb_ok = d.rgb_ok.wrapping_add(1));
                         }
