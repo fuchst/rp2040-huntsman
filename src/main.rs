@@ -161,6 +161,8 @@ static RELEASE_KEYS_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_CONFIGURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_SUSPENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Core 1 -> Core 0 usb_device_task: trigger USB remote wakeup on keypress while suspended.
+static REMOTE_WAKEUP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[inline]
 fn pc_host_active() -> bool {
@@ -416,6 +418,9 @@ impl UsbHandler for ProxyUsbHandler {
 
     fn suspended(&mut self, suspended: bool) {
         PC_SUSPENDED.store(suspended, core::sync::atomic::Ordering::Release);
+        if suspended {
+            REMOTE_WAKEUP_SIGNAL.reset();
+        }
     }
 }
 static CDC_STATE: StaticCell<CdcState<'static>> = StaticCell::new();
@@ -536,6 +541,7 @@ fn main() -> ! {
     usb_config.serial_number = Some("RH-RP2040-001");
     usb_config.max_power = 500;
     usb_config.max_packet_size_0 = 64;
+    usb_config.supports_remote_wakeup = true;
 
     let mut builder = Builder::new(
         driver,
@@ -629,7 +635,15 @@ fn core1_init(
 
 #[embassy_executor::task]
 async fn usb_device_task(mut usb: UsbDevice<'static, usb::Driver<'static, USB>>) {
-    usb.run().await;
+    loop {
+        usb.run_until_suspend().await;
+        match select(usb.wait_resume(), REMOTE_WAKEUP_SIGNAL.wait()).await {
+            Either::First(()) => {}
+            Either::Second(()) => {
+                let _ = usb.remote_wakeup().await;
+            }
+        }
+    }
 }
 
 /// Defers the DFU reboot briefly so `dfuMANIFEST` -> `dfuIDLE` completes cleanly,
@@ -1412,9 +1426,15 @@ async fn pio_usb_host_task(
             {
                 Either4::First(Ok(n)) => {
                     update_diag(|d| d.reports_in = d.reports_in.wrapping_add(1));
-                    if n >= 8 && pc_host_active() {
-                        let kbd_report: [u8; 8] = report_buf[..8].try_into().unwrap();
-                        let _ = KEY_REPORT_CHANNEL.try_send(kbd_report);
+                    if n >= 8 {
+                        if pc_host_active() {
+                            let kbd_report: [u8; 8] = report_buf[..8].try_into().unwrap();
+                            let _ = KEY_REPORT_CHANNEL.try_send(kbd_report);
+                        } else if report_buf[0] != 0
+                            || report_buf[2..8].iter().any(|&k| k > 0x03)
+                        {
+                            REMOTE_WAKEUP_SIGNAL.signal(());
+                        }
                     }
                 }
                 Either4::First(Err(e)) => {
