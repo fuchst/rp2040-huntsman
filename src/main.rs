@@ -1243,6 +1243,10 @@ async fn pio_usb_host_task(
         let mut report_buf = [0u8; 64];
         let mut media_buf = [0u8; 64];
         let mut rgb_err_streak = 0u8;
+        let w0 = wire_debug_snapshot();
+        let mut prev_in_ok = w0.in_ok;
+        let mut prev_in_nak = w0.in_nak;
+        let mut prev_in_norep = w0.in_no_reply;
         loop {
             let media_fut = async {
                 match media_pipe.as_mut() {
@@ -1286,6 +1290,24 @@ async fn pio_usb_host_task(
                     media_pipe = None;
                 }
                 Either4::Third(frame) => {
+                    // Detect a wedged/browned-out keyboard that still holds D+ high
+                    // (zero ACK/NAK replies while NoReply climbs rapidly).
+                    let w = wire_debug_snapshot();
+                    if w.in_ok == prev_in_ok && w.in_nak == prev_in_nak {
+                        if w.in_no_reply.wrapping_sub(prev_in_norep) >= 250 {
+                            warn!("Keyboard USB unresponsive (250+ norep, 0 ack/nak); resetting bus");
+                            update_diag(|d| {
+                                d.stage = HostStage::Disconnected;
+                                d.last_err = DiagErr::HidReadErr;
+                            });
+                            break;
+                        }
+                    } else {
+                        prev_in_ok = w.in_ok;
+                        prev_in_nak = w.in_nak;
+                        prev_in_norep = w.in_no_reply;
+                    }
+
                     if is_huntsman {
                         if !razer_rgb_active {
                             if Instant::now() < razer_next_retry {
