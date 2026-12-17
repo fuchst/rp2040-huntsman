@@ -782,6 +782,7 @@ fn handle_cdc_command(
                 "  ripple_decay        500..=1020\r\n",
                 "  ripple_speed        16..=1024\r\n",
                 "  ripple_band         64..=2048\r\n",
+                "  ripple_falloff      smooth | linear | gamma\r\n",
                 "  fps                 10..=120\r\n",
                 "  led                 off | on | status"
             )

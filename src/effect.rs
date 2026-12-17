@@ -3,7 +3,7 @@
 //! Uses 12-bit fixed-point arithmetic (`0..=4096`) to run cleanly on Cortex-M0+
 //! without software floating-point overhead, parameterized by `EffectConfig`.
 
-use crate::config::EffectConfig;
+use crate::config::{EffectConfig, RippleFalloff};
 use crate::razer_protocol::{MATRIX_COLS, MATRIX_ROWS};
 
 /// Full fixed-point weight (`1.0` in Q0.12).
@@ -149,7 +149,22 @@ impl ReactiveMatrix {
                     let diff = dist_q8.abs_diff(rip.radius_q8);
 
                     if diff < ripple_band {
-                        let falloff = ((ripple_band - diff) * (rip.intensity as u32)) / ripple_band;
+                        let t_q12 = ((ripple_band - diff) << 12) / ripple_band;
+                        let curve_q12 = match self.config.ripple_falloff {
+                            RippleFalloff::Linear => t_q12,
+                            RippleFalloff::Smooth => {
+                                let t2 = (t_q12 * t_q12) >> 12;
+                                let t3 = (t2 * t_q12) >> 12;
+                                (3 * t2).saturating_sub(2 * t3)
+                            }
+                            RippleFalloff::Gamma => {
+                                let t2 = (t_q12 * t_q12) >> 12;
+                                let t3 = (t2 * t_q12) >> 12;
+                                let s = (3 * t2).saturating_sub(2 * t3);
+                                (s * s) >> 12
+                            }
+                        };
+                        let falloff = (curve_q12 * (rip.intensity as u32)) >> 12;
                         ripple_w = ripple_w.saturating_add(falloff).min(WEIGHT_ONE as u32);
                     }
                 }
