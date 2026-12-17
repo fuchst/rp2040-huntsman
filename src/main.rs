@@ -1200,6 +1200,7 @@ async fn pio_usb_host_task(
         let mut razer_setup = set_report_setup_bytes_with_index(SET_REPORT_W_INDEX);
         let mut razer_rgb_active = false;
         let mut razer_next_retry = Instant::now();
+        let mut last_sent_frame: Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> = None;
 
         if is_huntsman {
             let init_pkt = build_init_normal_mode();
@@ -1310,6 +1311,7 @@ async fn pio_usb_host_task(
 
                     if is_huntsman {
                         if !razer_rgb_active {
+                            last_sent_frame = None;
                             if Instant::now() < razer_next_retry {
                                 continue;
                             }
@@ -1327,12 +1329,23 @@ async fn pio_usb_host_task(
                             }
                         }
 
+                        if last_sent_frame.as_ref() == Some(&frame) {
+                            continue;
+                        }
+
                         let mut frame_ok = true;
                         for row in 0..MATRIX_ROWS {
+                            if last_sent_frame
+                                .as_ref()
+                                .is_some_and(|prev| prev[row] == frame[row])
+                            {
+                                continue;
+                            }
                             let pkt = build_custom_frame_row(row as u8, &frame[row]);
                             if let Err(e) = ctrl_pipe.control_out(&razer_setup, &pkt).await {
                                 warn!("RGB row {} SET_REPORT error: {:?}", row, e);
                                 frame_ok = false;
+                                last_sent_frame = None;
                                 rgb_err_streak = rgb_err_streak.saturating_add(1);
                                 update_diag(|d| {
                                     d.rgb_err = d.rgb_err.wrapping_add(1);
@@ -1347,6 +1360,7 @@ async fn pio_usb_host_task(
                             }
                         }
                         if frame_ok {
+                            last_sent_frame = Some(frame);
                             rgb_err_streak = 0;
                             update_diag(|d| d.rgb_ok = d.rgb_ok.wrapping_add(1));
                         }
