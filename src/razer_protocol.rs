@@ -27,6 +27,7 @@ pub const CMD_ID_DEVICE_MODE: u8 = 0x02;
 pub const CMD_ID_CUSTOM_FRAME: u8 = 0x03;
 
 pub const DEVICE_MODE_NORMAL: u8 = 0x00;
+pub const EFFECT_NONE: u8 = 0x00;
 pub const EFFECT_CUSTOM_FRAME: u8 = 0x08;
 
 /// Raw 8-byte USB SETUP packet for a 90-byte Razer HID Feature SET_REPORT using default wIndex.
@@ -105,6 +106,16 @@ pub fn build_enable_custom_frame() -> [u8; RAZER_REPORT_LEN] {
         CMD_ID_DEVICE_MODE,
         0x03,
         &[0x00, 0x00, EFFECT_CUSTOM_FRAME],
+    )
+}
+
+/// Build the extended matrix effect-off packet (0x0F, 0x02 -> 0x00) in volatile storage.
+pub fn build_disable_custom_frame() -> [u8; RAZER_REPORT_LEN] {
+    build_razer_packet(
+        CMD_CLASS_EXTENDED_MATRIX,
+        CMD_ID_DEVICE_MODE,
+        0x03,
+        &[0x00, 0x00, EFFECT_NONE],
     )
 }
 

@@ -70,7 +70,7 @@ use embassy_usb::class::hid::{
 };
 use embassy_usb::control::OutResponse;
 use embassy_usb::driver::EndpointError;
-use embassy_usb::{Builder, Config as UsbConfig, UsbDevice};
+use embassy_usb::{Builder, Config as UsbConfig, Handler as UsbHandler, UsbDevice};
 use embassy_usb::class::dfu::consts::Status as DfuStatus;
 use embassy_usb::class::dfu::dfu_mode::{
     DfuState, Handler as DfuHandler, usb_dfu as usb_dfu_mode,
@@ -100,8 +100,8 @@ use crate::hid_consumer::{
 use crate::ram_flash::RamFlash;
 use crate::razer_protocol::{
     MATRIX_COLS, MATRIX_ROWS, RAZER_VID, SET_REPORT_W_INDEX, build_custom_frame_row,
-    build_enable_custom_frame, build_init_normal_mode, hid_keycode_to_coord, is_huntsman_pid,
-    modifier_bit_to_coord, set_report_setup_bytes_with_index,
+    build_disable_custom_frame, build_enable_custom_frame, build_init_normal_mode,
+    hid_keycode_to_coord, is_huntsman_pid, modifier_bit_to_coord, set_report_setup_bytes_with_index,
 };
 
 /// RP2040 total QSPI flash size: 2 MiB.
@@ -159,6 +159,14 @@ static DFU_RESET_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Core 0 dfu_reset_task -> hid_forward_task: flush an empty all-keys-released report before reset.
 static RELEASE_KEYS_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PC_CONFIGURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PC_SUSPENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn pc_host_active() -> bool {
+    PC_CONFIGURED.load(core::sync::atomic::Ordering::Acquire)
+        && !PC_SUSPENDED.load(core::sync::atomic::Ordering::Acquire)
+}
 /// Bitmask of currently held keys per matrix row (`bit c` set = key `(r, c)` is pressed).
 static HELD_KEY_MASK: [core::sync::atomic::AtomicU32; MATRIX_ROWS] = [
     core::sync::atomic::AtomicU32::new(0),
@@ -382,6 +390,34 @@ static DFU_STATE: StaticCell<DfuState<CleanDfuHandler<'static>>> = StaticCell::n
 static HID_STATE: StaticCell<HidState<'static>> = StaticCell::new();
 static MEDIA_HID_STATE: StaticCell<HidState<'static>> = StaticCell::new();
 static HID_REQ_HANDLER: StaticCell<ProxyHidRequestHandler> = StaticCell::new();
+static USB_HANDLER: StaticCell<ProxyUsbHandler> = StaticCell::new();
+
+struct ProxyUsbHandler;
+
+impl UsbHandler for ProxyUsbHandler {
+    fn enabled(&mut self, enabled: bool) {
+        if !enabled {
+            PC_CONFIGURED.store(false, core::sync::atomic::Ordering::Release);
+            PC_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn reset(&mut self) {
+        PC_CONFIGURED.store(false, core::sync::atomic::Ordering::Release);
+        PC_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    fn configured(&mut self, configured: bool) {
+        PC_CONFIGURED.store(configured, core::sync::atomic::Ordering::Release);
+        if configured {
+            PC_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn suspended(&mut self, suspended: bool) {
+        PC_SUSPENDED.store(suspended, core::sync::atomic::Ordering::Release);
+    }
+}
 static CDC_STATE: StaticCell<CdcState<'static>> = StaticCell::new();
 static CONFIG_DESC: StaticCell<[u8; 512]> = StaticCell::new();
 static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
@@ -509,6 +545,7 @@ fn main() -> ! {
         MSOS_DESC.init([0; 256]),
         CONTROL_BUF.init([0; DFU_BLOCK_SIZE]),
     );
+    builder.handler(USB_HANDLER.init(ProxyUsbHandler));
 
     let hid_req = HID_REQ_HANDLER.init(ProxyHidRequestHandler);
     let hid_state = HID_STATE.init(HidState::new());
@@ -822,7 +859,13 @@ fn handle_cdc_command(
             Some(Speed::Low) => "Low",
             _ => "None",
         };
-        let _ = writeln!(out, "stage: {} ({})", diag.stage.as_str(), speed_str);
+        let _ = writeln!(
+            out,
+            "stage: {} ({}, pc={})",
+            diag.stage.as_str(),
+            speed_str,
+            if pc_host_active() { "up" } else { "down" }
+        );
         let _ = writeln!(
             out,
             "device: {:04x}:{:04x} huntsman={} rgb={}",
@@ -1292,6 +1335,7 @@ async fn pio_usb_host_task(
         let mut razer_next_retry = Instant::now();
         let mut fn_held = false;
         let mut fn_resume_at = Instant::now();
+        let mut host_leds_off = false;
         let mut last_sent_frame: Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> = None;
 
         if is_huntsman {
@@ -1423,6 +1467,25 @@ async fn pio_usb_host_task(
                     }
 
                     if is_huntsman {
+                        if !pc_host_active() {
+                            if !host_leds_off && razer_rgb_active {
+                                let off_pkt = build_disable_custom_frame();
+                                if ctrl_pipe.control_out(&razer_setup, &off_pkt).await.is_ok() {
+                                    host_leds_off = true;
+                                    last_sent_frame = None;
+                                }
+                            }
+                            continue;
+                        }
+                        if host_leds_off {
+                            let custom_pkt = build_enable_custom_frame();
+                            if ctrl_pipe.control_out(&razer_setup, &custom_pkt).await.is_ok() {
+                                host_leds_off = false;
+                                last_sent_frame = None;
+                            } else {
+                                continue;
+                            }
+                        }
                         if fn_held || Instant::now() < fn_resume_at {
                             continue;
                         }
