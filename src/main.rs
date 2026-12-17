@@ -1088,6 +1088,7 @@ async fn rgb_effect_task(
     let mut matrix = ReactiveMatrix::with_config(initial_config);
     let mut current_fps = initial_config.fps;
     let mut led_mode = initial_config.led;
+    let mut prev_host_active = pc_host_active();
     let mut ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
     let mut frame_count: u32 = 0;
 
@@ -1102,6 +1103,16 @@ async fn rgb_effect_task(
                 ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
             }
         }
+
+        let host_active = pc_host_active();
+        if !host_active || !prev_host_active {
+            while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
+            for slot in HELD_KEY_MASK.iter() {
+                slot.store(0, core::sync::atomic::Ordering::Relaxed);
+            }
+            matrix.clear();
+        }
+        prev_host_active = host_active;
 
         while let Ok((row, col)) = KEY_EVENT_CHANNEL.try_receive() {
             matrix.trigger_key(row, col);
@@ -1401,7 +1412,7 @@ async fn pio_usb_host_task(
             {
                 Either4::First(Ok(n)) => {
                     update_diag(|d| d.reports_in = d.reports_in.wrapping_add(1));
-                    if n >= 8 {
+                    if n >= 8 && pc_host_active() {
                         let kbd_report: [u8; 8] = report_buf[..8].try_into().unwrap();
                         let _ = KEY_REPORT_CHANNEL.try_send(kbd_report);
                     }
@@ -1419,7 +1430,9 @@ async fn pio_usb_host_task(
                     if let Some(spec) = media_spec {
                         if let Some(usage) = spec.extract_usage(&media_buf[..n]) {
                             update_diag(|d| d.media_in = d.media_in.wrapping_add(1));
-                            let _ = MEDIA_REPORT_CHANNEL.try_send(usage);
+                            if pc_host_active() {
+                                let _ = MEDIA_REPORT_CHANNEL.try_send(usage);
+                            }
                             handled = true;
                         }
                     }

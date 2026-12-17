@@ -67,6 +67,13 @@ impl ReactiveMatrix {
         self.recompute_rates();
     }
 
+    /// Clear all active flashes and ripples back to the idle base state.
+    pub fn clear(&mut self) {
+        self.flash = [[0; MATRIX_COLS]; MATRIX_ROWS];
+        self.ripples = [Ripple::empty(); MAX_RIPPLES];
+        self.frame = [[self.config.base; MATRIX_COLS]; MATRIX_ROWS];
+    }
+
     /// Precompute per-frame decay and speed normalized against a 60 FPS reference.
     fn recompute_rates(&mut self) {
         let fps = self.config.fps.max(1) as u32;
