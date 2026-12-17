@@ -759,13 +759,32 @@ fn handle_cdc_command(
     live_cfg: &mut EffectConfig,
     flash: &'static SharedFlash,
     config_offset: u32,
-) -> StackText<768> {
-    let mut out = StackText::<768>::new();
+) -> StackText<1024> {
+    let mut out = StackText::<1024>::new();
 
     if line == "help" {
         let _ = writeln!(
             out,
-            "Commands:\r\n  status            (compact USB/HID/RGB summary)\r\n  debug             (full USB pins, endpoints, and wire counters)\r\n  version           (firmware git version)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  led <mode>        (off, on, status)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120), led (off|on|status)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
+            concat!(
+                "Commands:\r\n",
+                "  status              compact USB/HID/RGB summary\r\n",
+                "  debug               full USB pins, endpoints, and wire counters\r\n",
+                "  version             firmware git version\r\n",
+                "  show                active parameters\r\n",
+                "  set <key> <val>     set parameter (or <key>=<val>)\r\n",
+                "  led <mode>          onboard LED: off | on | status\r\n",
+                "  save                persist settings to flash\r\n",
+                "  reset               load defaults (not saved)\r\n",
+                "  test                trigger center ripple\r\n",
+                "Keys:\r\n",
+                "  base|flash|ripple   R,G,B or #RRGGBB\r\n",
+                "  flash_decay         500..=1020\r\n",
+                "  ripple_decay        500..=1020\r\n",
+                "  ripple_speed        16..=1024\r\n",
+                "  ripple_band         64..=2048\r\n",
+                "  fps                 10..=120\r\n",
+                "  led                 off | on | status"
+            )
         );
         return out;
     }

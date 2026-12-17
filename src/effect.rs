@@ -37,6 +37,9 @@ impl Ripple {
 /// 6x22 RGB effect simulator combining per-key flash decay and radial waves.
 pub struct ReactiveMatrix {
     config: EffectConfig,
+    eff_flash_decay: u32,
+    eff_ripple_decay: u32,
+    eff_ripple_speed: u32,
     flash: [[u16; MATRIX_COLS]; MATRIX_ROWS],
     ripples: [Ripple; MAX_RIPPLES],
     next_ripple_slot: usize,
@@ -45,17 +48,38 @@ pub struct ReactiveMatrix {
 
 impl ReactiveMatrix {
     pub fn with_config(config: EffectConfig) -> Self {
-        Self {
+        let mut m = Self {
             config,
+            eff_flash_decay: config.flash_decay as u32,
+            eff_ripple_decay: config.ripple_decay as u32,
+            eff_ripple_speed: config.ripple_speed as u32,
             flash: [[0; MATRIX_COLS]; MATRIX_ROWS],
             ripples: [Ripple::empty(); MAX_RIPPLES],
             next_ripple_slot: 0,
             frame: [[config.base; MATRIX_COLS]; MATRIX_ROWS],
-        }
+        };
+        m.recompute_rates();
+        m
     }
 
     pub fn set_config(&mut self, config: EffectConfig) {
         self.config = config;
+        self.recompute_rates();
+    }
+
+    /// Precompute per-frame decay and speed normalized against a 60 FPS reference.
+    fn recompute_rates(&mut self) {
+        let fps = self.config.fps.max(1) as u32;
+        if fps == 60 {
+            self.eff_flash_decay = self.config.flash_decay as u32;
+            self.eff_ripple_decay = self.config.ripple_decay as u32;
+            self.eff_ripple_speed = self.config.ripple_speed as u32;
+        } else {
+            let dt = 60.0f32 / (fps as f32);
+            self.eff_flash_decay = normalize_decay_1024(self.config.flash_decay, dt);
+            self.eff_ripple_decay = normalize_decay_1024(self.config.ripple_decay, dt);
+            self.eff_ripple_speed = ((self.config.ripple_speed as u32 * 60 + fps / 2) / fps).max(1);
+        }
     }
 
     /// Trigger a bright keypress flash and spawn an expanding radial ripple at `(row, col)`.
@@ -93,9 +117,9 @@ impl ReactiveMatrix {
         let base_color = self.config.base;
         let flash_color = self.config.flash;
         let ripple_color = self.config.ripple;
-        let flash_decay = self.config.flash_decay as u32;
-        let ripple_decay = self.config.ripple_decay as u32;
-        let ripple_speed = self.config.ripple_speed as u32;
+        let flash_decay = self.eff_flash_decay;
+        let ripple_decay = self.eff_ripple_decay;
+        let ripple_speed = self.eff_ripple_speed;
         let ripple_band = self.config.ripple_band as u32;
 
         // 1. Decay per-key flash values.
@@ -155,6 +179,45 @@ impl ReactiveMatrix {
 }
 
 /// Linear interpolation between two RGB colors using a Q0.12 weight (`0..=4096`).
+#[inline]
+fn normalize_decay_1024(decay: u16, dt: f32) -> u32 {
+    let m = (decay as f32) / 1024.0;
+    // ln(m) via u = (m - 1) / (m + 1), accurate for m in [0.48, 1.0).
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let ln_m = 2.0 * u * (1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 / 7.0)));
+    let y = ln_m * dt;
+
+    // Range-reduce y = k * ln(2) + r so |r| <= ln(2)/2.
+    const LN2: f32 = core::f32::consts::LN_2;
+    let k_f = y / LN2;
+    let k = if k_f >= 0.0 {
+        (k_f + 0.5) as i32
+    } else {
+        (k_f - 0.5) as i32
+    };
+    let r = y - (k as f32) * LN2;
+    let exp_r = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r / 120.0))));
+
+    let mut scale = exp_r;
+    if k < 0 {
+        let mut shift = (-k) as u32;
+        while shift > 0 {
+            scale *= 0.5;
+            shift -= 1;
+        }
+    } else if k > 0 {
+        let mut shift = k as u32;
+        while shift > 0 {
+            scale *= 2.0;
+            shift -= 1;
+        }
+    }
+
+    let out = (scale * 1024.0 + 0.5) as i32;
+    out.clamp(1, 1023) as u32
+}
+
 #[inline]
 fn lerp_rgb(a: [u8; 3], b: [u8; 3], w: u16) -> [u8; 3] {
     let w = (w.min(WEIGHT_ONE)) as i32;

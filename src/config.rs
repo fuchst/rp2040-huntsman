@@ -154,17 +154,45 @@ impl EffectConfig {
         Ok(())
     }
 
-    /// Format current settings for serial display.
+    /// Format current settings and allowed value ranges for serial display.
     pub fn write_summary<W: Write>(&self, out: &mut W) -> core::fmt::Result {
-        writeln!(out, "base={},{},{}", self.base[0], self.base[1], self.base[2])?;
-        writeln!(out, "flash={},{},{}", self.flash[0], self.flash[1], self.flash[2])?;
-        writeln!(out, "ripple={},{},{}", self.ripple[0], self.ripple[1], self.ripple[2])?;
-        writeln!(out, "flash_decay={}", self.flash_decay)?;
-        writeln!(out, "ripple_decay={}", self.ripple_decay)?;
-        writeln!(out, "ripple_speed={}", self.ripple_speed)?;
-        writeln!(out, "ripple_band={}", self.ripple_band)?;
-        writeln!(out, "fps={}", self.fps)?;
-        writeln!(out, "led={}", self.led.as_str())
+        writeln!(
+            out,
+            "base={},{},{} (R,G,B or #RRGGBB)",
+            self.base[0], self.base[1], self.base[2]
+        )?;
+        writeln!(
+            out,
+            "flash={},{},{} (R,G,B or #RRGGBB)",
+            self.flash[0], self.flash[1], self.flash[2]
+        )?;
+        writeln!(
+            out,
+            "ripple={},{},{} (R,G,B or #RRGGBB)",
+            self.ripple[0], self.ripple[1], self.ripple[2]
+        )?;
+        writeln!(
+            out,
+            "flash_decay={} ({}..={})",
+            self.flash_decay, FLASH_DECAY_MIN, FLASH_DECAY_MAX
+        )?;
+        writeln!(
+            out,
+            "ripple_decay={} ({}..={})",
+            self.ripple_decay, RIPPLE_DECAY_MIN, RIPPLE_DECAY_MAX
+        )?;
+        writeln!(
+            out,
+            "ripple_speed={} ({}..={})",
+            self.ripple_speed, RIPPLE_SPEED_MIN, RIPPLE_SPEED_MAX
+        )?;
+        writeln!(
+            out,
+            "ripple_band={} ({}..={})",
+            self.ripple_band, RIPPLE_BAND_MIN, RIPPLE_BAND_MAX
+        )?;
+        writeln!(out, "fps={} ({}..={})", self.fps, FPS_MIN, FPS_MAX)?;
+        writeln!(out, "led={} (off|on|status)", self.led.as_str())
     }
 
     /// Serialize to a 256-byte flash record with header and FNV-1a checksum.
