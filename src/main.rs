@@ -287,6 +287,9 @@ struct HostDiag {
     reports_sent: u32,
     media_in: u32,
     media_sent: u32,
+    media_other_cnt: u32,
+    media_other_len: u8,
+    media_other_bytes: [u8; 8],
     init_ok: bool,
     rgb_ok: u32,
     rgb_err: u32,
@@ -316,6 +319,9 @@ impl HostDiag {
             reports_sent: 0,
             media_in: 0,
             media_sent: 0,
+            media_other_cnt: 0,
+            media_other_len: 0,
+            media_other_bytes: [0; 8],
             init_ok: false,
             rgb_ok: 0,
             rgb_err: 0,
@@ -823,6 +829,13 @@ fn handle_cdc_command(
         );
         let _ = writeln!(
             out,
+            "media_other: cnt={} len={} data={:02x?}",
+            diag.media_other_cnt,
+            diag.media_other_len,
+            &diag.media_other_bytes[..(diag.media_other_len as usize).min(8)]
+        );
+        let _ = writeln!(
+            out,
             "razer: init_ok={} rgb_ok={} rgb_err={} last_err={}",
             diag.init_ok,
             diag.rgb_ok,
@@ -1205,6 +1218,8 @@ async fn pio_usb_host_task(
         let mut razer_setup = set_report_setup_bytes_with_index(SET_REPORT_W_INDEX);
         let mut razer_rgb_active = false;
         let mut razer_next_retry = Instant::now();
+        let mut fn_held = false;
+        let mut fn_resume_at = Instant::now();
         let mut last_sent_frame: Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> = None;
 
         if is_huntsman {
@@ -1284,11 +1299,32 @@ async fn pio_usb_host_task(
                     break;
                 }
                 Either4::Second(Ok(n)) => {
+                    let mut handled = false;
                     if let Some(spec) = media_spec {
                         if let Some(usage) = spec.extract_usage(&media_buf[..n]) {
                             update_diag(|d| d.media_in = d.media_in.wrapping_add(1));
                             let _ = MEDIA_REPORT_CHANNEL.try_send(usage);
+                            handled = true;
                         }
+                    }
+                    if !handled {
+                        if is_huntsman && n >= 2 && media_buf[0] == 0x04 {
+                            let held = media_buf[1..n].iter().any(|&b| b != 0);
+                            if held {
+                                fn_held = true;
+                            } else if fn_held {
+                                fn_held = false;
+                                fn_resume_at = Instant::now() + Duration::from_millis(150);
+                                last_sent_frame = None;
+                            }
+                        }
+                        update_diag(|d| {
+                            d.media_other_cnt = d.media_other_cnt.wrapping_add(1);
+                            d.media_other_len = n.min(255) as u8;
+                            let copy_len = n.min(8);
+                            d.media_other_bytes = [0; 8];
+                            d.media_other_bytes[..copy_len].copy_from_slice(&media_buf[..copy_len]);
+                        });
                     }
                 }
                 Either4::Second(Err(e)) => {
@@ -1315,6 +1351,9 @@ async fn pio_usb_host_task(
                     }
 
                     if is_huntsman {
+                        if fn_held || Instant::now() < fn_resume_at {
+                            continue;
+                        }
                         if !razer_rgb_active {
                             last_sent_frame = None;
                             if Instant::now() < razer_next_retry {
