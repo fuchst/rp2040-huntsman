@@ -91,7 +91,7 @@ use rp_pio_usb_host::{
 use static_cell::StaticCell;
 use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
 
-use crate::config::{EffectConfig, config_flash_offset};
+use crate::config::{EffectConfig, LedMode, config_flash_offset};
 use crate::effect::ReactiveMatrix;
 use crate::ram_flash::RamFlash;
 use crate::razer_protocol::{
@@ -410,8 +410,8 @@ fn main() -> ! {
     let p = embassy_rp::init(embassy_rp::config::Config::new(clocks));
 
     // Turn on onboard LED (GP25) immediately as a boot-stage indicator;
-    // once the main loop starts, rgb_effect_task blinks it as a heartbeat.
-    let led = Output::new(p.PIN_25, Level::High);
+    // once the main loop starts, rgb_effect_task drives it according to EffectConfig::led.
+    let mut led = Output::new(p.PIN_25, Level::High);
 
     // Initialize SRAM-safe QSPI flash controller (Core 0 only) for bootloader, DFU, and config.
     let flash = AppFlash::new(p.FLASH);
@@ -420,6 +420,9 @@ fn main() -> ! {
     let config_offset = config_flash_offset();
     let (initial_config, loaded_from_flash) =
         flash_mutex.lock(|f| EffectConfig::load_from_flash(&mut *f.borrow_mut(), config_offset));
+    if initial_config.led == LedMode::Off {
+        led.set_low();
+    }
     info!(
         "EffectConfig loaded (from_flash={}): {:?}",
         loaded_from_flash, initial_config
@@ -707,7 +710,7 @@ fn handle_cdc_command(
     if line == "help" {
         let _ = writeln!(
             out,
-            "Commands:\r\n  status            (USB host, GPIO D+/D-, HID/RGB counters)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
+            "Commands:\r\n  status            (USB host, GPIO D+/D-, HID/RGB counters)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  led <mode>        (off, on, status)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120), led (off|on|status)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
         );
         return out;
     }
@@ -779,6 +782,24 @@ fn handle_cdc_command(
 
     if line == "show" {
         let _ = live_cfg.write_summary(&mut out);
+        return out;
+    }
+
+    if line == "led" {
+        let _ = writeln!(out, "led={}", live_cfg.led.as_str());
+        return out;
+    }
+
+    if let Some(mode) = line.strip_prefix("led ") {
+        match live_cfg.set_key_value("led", mode) {
+            Ok(()) => {
+                CONFIG_SIGNAL.signal(*live_cfg);
+                let _ = writeln!(out, "OK: led={}", live_cfg.led.as_str());
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR: {}", e);
+            }
+        }
         return out;
     }
 
@@ -879,6 +900,7 @@ async fn rgb_effect_task(
 ) {
     let mut matrix = ReactiveMatrix::with_config(initial_config);
     let mut current_fps = initial_config.fps;
+    let mut led_mode = initial_config.led;
     let mut ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
     let mut frame_count: u32 = 0;
 
@@ -887,6 +909,7 @@ async fn rgb_effect_task(
 
         if let Some(new_cfg) = CONFIG_SIGNAL.try_take() {
             matrix.set_config(new_cfg);
+            led_mode = new_cfg.led;
             if new_cfg.fps != current_fps {
                 current_fps = new_cfg.fps;
                 ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
@@ -901,27 +924,33 @@ async fn rgb_effect_task(
         RGB_FRAME_SIGNAL.signal(frame);
 
         frame_count = frame_count.wrapping_add(1);
-        let stage = HOST_DIAG.lock(|cell| cell.borrow().stage);
-        match stage {
-            HostStage::Running => {
-                // Fast ~5 Hz blink: USB keyboard detected and HID polling active.
-                let step = (current_fps as u32 / 10).max(1);
-                if frame_count % step == 0 {
-                    led.toggle();
-                }
-            }
-            HostStage::EnumFailed | HostStage::NoHid => {
-                // Double-flash once per second: attach seen, enumeration/HID failed.
-                let phase = frame_count % (current_fps as u32).max(10);
-                let step = (current_fps as u32 / 10).max(1);
-                let on = phase < step || (phase >= step * 2 && phase < step * 3);
-                led.set_level(if on { Level::High } else { Level::Low });
-            }
-            _ => {
-                // Slow ~1 Hz heartbeat: waiting for keyboard attach.
-                let half_sec_frames = (current_fps as u32 / 2).max(1);
-                if frame_count % half_sec_frames == 0 {
-                    led.toggle();
+        match led_mode {
+            LedMode::Off => led.set_low(),
+            LedMode::On => led.set_high(),
+            LedMode::Status => {
+                let stage = HOST_DIAG.lock(|cell| cell.borrow().stage);
+                match stage {
+                    HostStage::Running => {
+                        // Fast ~5 Hz blink: USB keyboard detected and HID polling active.
+                        let step = (current_fps as u32 / 10).max(1);
+                        if frame_count % step == 0 {
+                            led.toggle();
+                        }
+                    }
+                    HostStage::EnumFailed | HostStage::NoHid => {
+                        // Double-flash once per second: attach seen, enumeration/HID failed.
+                        let phase = frame_count % (current_fps as u32).max(10);
+                        let step = (current_fps as u32 / 10).max(1);
+                        let on = phase < step || (phase >= step * 2 && phase < step * 3);
+                        led.set_level(if on { Level::High } else { Level::Low });
+                    }
+                    _ => {
+                        // Slow ~1 Hz heartbeat: waiting for keyboard attach.
+                        let half_sec_frames = (current_fps as u32 / 2).max(1);
+                        if frame_count % half_sec_frames == 0 {
+                            led.toggle();
+                        }
+                    }
                 }
             }
         }

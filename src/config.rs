@@ -19,6 +19,25 @@ pub const RIPPLE_BAND_MAX: u16 = 2048;
 pub const FPS_MIN: u8 = 10;
 pub const FPS_MAX: u8 = 120;
 
+/// Onboard LED (`GP25`) behavior mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, defmt::Format)]
+#[repr(u8)]
+pub enum LedMode {
+    Status = 0,
+    Off = 1,
+    On = 2,
+}
+
+impl LedMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+}
+
 /// Tunable RGB & physics parameters for `ReactiveMatrix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, defmt::Format)]
 pub struct EffectConfig {
@@ -38,6 +57,8 @@ pub struct EffectConfig {
     pub ripple_band: u16,
     /// Simulation frame rate in Hz (`10..=120`).
     pub fps: u8,
+    /// Onboard LED (`GP25`) mode (`off`, `on`, or `status`).
+    pub led: LedMode,
 }
 
 impl Default for EffectConfig {
@@ -51,6 +72,7 @@ impl Default for EffectConfig {
             ripple_speed: 64,
             ripple_band: 480,
             fps: 60,
+            led: LedMode::Status,
         }
     }
 }
@@ -121,6 +143,9 @@ impl EffectConfig {
             "fps" => {
                 next.fps = parse_u8_range(value, FPS_MIN, FPS_MAX, "fps must be 10..=120")?;
             }
+            "led" => {
+                next.led = parse_led_mode(value)?;
+            }
             _ => return Err("unknown key (try 'help')"),
         }
 
@@ -138,7 +163,8 @@ impl EffectConfig {
         writeln!(out, "ripple_decay={}", self.ripple_decay)?;
         writeln!(out, "ripple_speed={}", self.ripple_speed)?;
         writeln!(out, "ripple_band={}", self.ripple_band)?;
-        writeln!(out, "fps={}", self.fps)
+        writeln!(out, "fps={}", self.fps)?;
+        writeln!(out, "led={}", self.led.as_str())
     }
 
     /// Serialize to a 256-byte flash record with header and FNV-1a checksum.
@@ -154,6 +180,7 @@ impl EffectConfig {
         buf[18..20].copy_from_slice(&self.ripple_speed.to_le_bytes());
         buf[20..22].copy_from_slice(&self.ripple_band.to_le_bytes());
         buf[22] = self.fps;
+        buf[23] = self.led as u8;
 
         let crc = fnv1a_32(&buf[..252]);
         buf[252..256].copy_from_slice(&crc.to_le_bytes());
@@ -170,6 +197,13 @@ impl EffectConfig {
             return None;
         }
 
+        let led = match buf[23] {
+            0 => LedMode::Status,
+            1 => LedMode::Off,
+            2 => LedMode::On,
+            _ => return None,
+        };
+
         let cfg = Self {
             base: [buf[5], buf[6], buf[7]],
             flash: [buf[8], buf[9], buf[10]],
@@ -179,6 +213,7 @@ impl EffectConfig {
             ripple_speed: u16::from_le_bytes([buf[18], buf[19]]),
             ripple_band: u16::from_le_bytes([buf[20], buf[21]]),
             fps: buf[22],
+            led,
         };
         cfg.validate().ok()?;
         Some(cfg)
@@ -259,6 +294,18 @@ fn parse_u16_range(s: &str, min: u16, max: u16, err: &'static str) -> Result<u16
         return Err(err);
     }
     Ok(v)
+}
+
+fn parse_led_mode(s: &str) -> Result<LedMode, &'static str> {
+    if s.eq_ignore_ascii_case("off") {
+        Ok(LedMode::Off)
+    } else if s.eq_ignore_ascii_case("on") {
+        Ok(LedMode::On)
+    } else if s.eq_ignore_ascii_case("status") {
+        Ok(LedMode::Status)
+    } else {
+        Err("led must be off, on, or status")
+    }
 }
 
 fn parse_u8_range(s: &str, min: u8, max: u8, err: &'static str) -> Result<u8, &'static str> {

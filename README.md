@@ -106,6 +106,7 @@ Connect to `/dev/ttyACM0` (Linux) or `COMx` (Windows) with e.g. `picocom /dev/tt
 | `ripple_speed` | `64` | `16..=1024` | `Q8` keys/frame (`N/256`) | Wave expansion speed (`64` = `0.25` keys/frame = `15` keys/s at `60` FPS) |
 | `ripple_band` | `480` | `64..=2048` | `Q8` keys (`N/256`) | Wavefront half-width (`480` ≈ `1.88` keys wide on each side) |
 | `fps` | `60` | `10..=120` | Hz | Simulation and RGB matrix refresh rate |
+| `led` | `status` | `off`, `on`, `status` | Mode | Onboard LED (`GP25`): force off, force on, or status blink |
 
 ### Serial CLI Commands
 
@@ -113,6 +114,7 @@ Connect to `/dev/ttyACM0` (Linux) or `COMx` (Windows) with e.g. `picocom /dev/tt
 status                        # USB host stage, GP15/GP14 line state, VID:PID, HID/RGB/wire counters
 show                          # print all active effect parameters
 set <key> <val>               # or <key>=<val>; live-preview immediately (e.g. set ripple_speed 48)
+led [<off|on|status>]         # get or set onboard LED mode (also via 'set led <mode>')
 save                          # persist active settings to CONFIG flash (0x101E9000, survives DFU)
 reset                         # restore firmware defaults in RAM (run 'save' to persist)
 test                          # trigger a synthetic ripple from key coordinate (2, 7)
