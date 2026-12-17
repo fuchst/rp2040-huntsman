@@ -159,6 +159,15 @@ static DFU_RESET_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Core 0 dfu_reset_task -> hid_forward_task: flush an empty all-keys-released report before reset.
 static RELEASE_KEYS_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Bitmask of currently held keys per matrix row (`bit c` set = key `(r, c)` is pressed).
+static HELD_KEY_MASK: [core::sync::atomic::AtomicU32; MATRIX_ROWS] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
 
 struct NoopReset;
 
@@ -614,6 +623,9 @@ async fn hid_forward_task(mut writer: HidWriter<'static, usb::Driver<'static, US
     loop {
         let report = match select(KEY_REPORT_CHANNEL.receive(), RELEASE_KEYS_SIGNAL.wait()).await {
             Either::Second(()) => {
+                for slot in HELD_KEY_MASK.iter() {
+                    slot.store(0, core::sync::atomic::Ordering::Relaxed);
+                }
                 let _ = writer.write(&[0u8; 8]).await;
                 continue;
             }
@@ -632,31 +644,38 @@ async fn hid_forward_task(mut writer: HidWriter<'static, usb::Driver<'static, US
             update_diag(|d| d.reports_sent = d.reports_sent.wrapping_add(1));
         }
 
-        // Detect rising-edge modifier presses.
-        let new_mods = report[0] & !prev_modifiers;
-        if new_mods != 0 {
-            for bit in 0..8u8 {
-                if (new_mods & (1 << bit)) != 0 {
-                    if let Some(coord) = modifier_bit_to_coord(bit) {
-                        let _ = KEY_EVENT_CHANNEL.try_send(coord);
+        // Update held-key bitmask (so pressed keys stay lit without decaying),
+        // and detect rising edges (so ripples only emit once per press).
+        let mut held = [0u32; MATRIX_ROWS];
+        for bit in 0..8u8 {
+            if (report[0] & (1 << bit)) != 0 {
+                if let Some((r, c)) = modifier_bit_to_coord(bit) {
+                    held[r as usize] |= 1u32 << c;
+                    if (prev_modifiers & (1 << bit)) == 0 {
+                        let _ = KEY_EVENT_CHANNEL.try_send((r, c));
                     }
                 }
             }
         }
         prev_modifiers = report[0];
 
-        // Detect rising-edge standard HID key presses (ignoring 0x00 empty / 0x01 rollover).
         let curr_keys: [u8; 6] = [
             report[2], report[3], report[4], report[5], report[6], report[7],
         ];
         for &k in curr_keys.iter() {
-            if k > 0x03 && !prev_keys.contains(&k) {
-                if let Some(coord) = hid_keycode_to_coord(k) {
-                    let _ = KEY_EVENT_CHANNEL.try_send(coord);
+            if k > 0x03 {
+                if let Some((r, c)) = hid_keycode_to_coord(k) {
+                    held[r as usize] |= 1u32 << c;
+                    if !prev_keys.contains(&k) {
+                        let _ = KEY_EVENT_CHANNEL.try_send((r, c));
+                    }
                 }
             }
         }
         prev_keys = curr_keys;
+        for r in 0..MATRIX_ROWS {
+            HELD_KEY_MASK[r].store(held[r], core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -1045,7 +1064,11 @@ async fn rgb_effect_task(
             matrix.trigger_key(row, col);
         }
 
-        let frame = *matrix.step();
+        let mut held_mask = [0u32; MATRIX_ROWS];
+        for r in 0..MATRIX_ROWS {
+            held_mask[r] = HELD_KEY_MASK[r].load(core::sync::atomic::Ordering::Relaxed);
+        }
+        let frame = *matrix.step(&held_mask);
         RGB_FRAME_SIGNAL.signal(frame);
 
         frame_count = frame_count.wrapping_add(1);
@@ -1474,6 +1497,9 @@ async fn pio_usb_host_task(
         drop(media_pipe);
         drop(ctrl_pipe);
         drop(hid);
+        for slot in HELD_KEY_MASK.iter() {
+            slot.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         bus_handle.free_address(enum_info.device_address);
         update_diag(|d| d.stage = HostStage::Disconnected);
         Timer::after_millis(200).await;

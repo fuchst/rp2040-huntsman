@@ -113,7 +113,10 @@ impl ReactiveMatrix {
     }
 
     /// Advance the simulation by one frame tick and return the rendered 6x22 RGB matrix.
-    pub fn step(&mut self) -> &[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
+    ///
+    /// Keys whose bit is set in `held_mask[row] & (1 << col)` stay at full flash brightness
+    /// without decaying until released.
+    pub fn step(&mut self, held_mask: &[u32; MATRIX_ROWS]) -> &[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
         let base_color = self.config.base;
         let flash_color = self.config.flash;
         let ripple_color = self.config.ripple;
@@ -122,10 +125,13 @@ impl ReactiveMatrix {
         let ripple_speed = self.eff_ripple_speed;
         let ripple_band = self.config.ripple_band as u32;
 
-        // 1. Decay per-key flash values.
-        for row in self.flash.iter_mut() {
-            for cell in row.iter_mut() {
-                if *cell > 0 {
+        // 1. Keep held keys at full flash brightness; decay released keys.
+        for (r, row) in self.flash.iter_mut().enumerate() {
+            let row_held = held_mask[r];
+            for (c, cell) in row.iter_mut().enumerate() {
+                if (row_held & (1u32 << c)) != 0 {
+                    *cell = WEIGHT_ONE;
+                } else if *cell > 0 {
                     let decayed = ((*cell as u32) * flash_decay) >> 10;
                     *cell = if decayed < 8 { 0 } else { decayed as u16 };
                 }
