@@ -111,7 +111,8 @@ Connect to `/dev/ttyACM0` (Linux) or `COMx` (Windows) with e.g. `picocom /dev/tt
 ### Serial CLI Commands
 
 ```text
-status                        # USB host stage, GP15/GP14 line state, VID:PID, HID/RGB/wire counters
+status                        # compact USB host, HID/media/RGB summary
+debug                         # full USB pins, endpoints, and wire-level counters
 version                       # print firmware version (git describe --always --dirty)
 show                          # print all active effect parameters
 set <key> <val>               # or <key>=<val>; live-preview immediately (e.g. set ripple_speed 48)

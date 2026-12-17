@@ -765,7 +765,7 @@ fn handle_cdc_command(
     if line == "help" {
         let _ = writeln!(
             out,
-            "Commands:\r\n  status            (USB host, GPIO D+/D-, HID/RGB counters)\r\n  version           (firmware git version)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  led <mode>        (off, on, status)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120), led (off|on|status)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
+            "Commands:\r\n  status            (compact USB/HID/RGB summary)\r\n  debug             (full USB pins, endpoints, and wire counters)\r\n  version           (firmware git version)\r\n  show              (active RGB parameters)\r\n  set <key> <val>   (or <key>=<val>)\r\n  led <mode>        (off, on, status)\r\n  save              (persist to flash)\r\n  reset             (load defaults)\r\n  test              (trigger center ripple)\r\nKeys: base|flash|ripple (R,G,B or #RRGGBB), flash_decay|ripple_decay (500..=1020), ripple_speed (16..=1024), ripple_band (64..=2048), fps (10..=120), led (off|on|status)\r\nLED: 1Hz slow=waiting, 2x/s=enum error, 5Hz fast=HID active"
         );
         return out;
     }
@@ -776,6 +776,34 @@ fn handle_cdc_command(
     }
 
     if line == "status" {
+        let diag = HOST_DIAG.lock(|cell| *cell.borrow());
+        let speed_str = match diag.speed {
+            Some(Speed::Full) => "Full",
+            Some(Speed::Low) => "Low",
+            _ => "None",
+        };
+        let _ = writeln!(out, "stage: {} ({})", diag.stage.as_str(), speed_str);
+        let _ = writeln!(
+            out,
+            "device: {:04x}:{:04x} huntsman={} rgb={}",
+            diag.vid, diag.pid, diag.is_huntsman, diag.init_ok
+        );
+        let _ = writeln!(
+            out,
+            "counts: hid={}/{} media={}/{} rgb={} err={} last_err={}",
+            diag.reports_in,
+            diag.reports_sent,
+            diag.media_in,
+            diag.media_sent,
+            diag.rgb_ok,
+            diag.rgb_err,
+            diag.last_err.as_str()
+        );
+        let _ = writeln!(out, "led: {}", live_cfg.led.as_str());
+        return out;
+    }
+
+    if line == "debug" {
         let diag = HOST_DIAG.lock(|cell| *cell.borrow());
         let (dp_pad, dm_pad) = read_usb_pad_levels();
         let line_hint = match (dp_pad, dm_pad) {
