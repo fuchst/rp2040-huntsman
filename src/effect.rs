@@ -244,19 +244,23 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], w: u16) -> [u8; 3] {
     ]
 }
 
-/// Fast integer square root for Q16 squared distances.
+/// Exact bitwise integer square root for Q16 squared distances.
 #[inline]
 fn isqrt_u32(n: u32) -> u32 {
-    if n == 0 {
-        return 0;
+    let mut x = n;
+    let mut res = 0u32;
+    let mut bit = 1u32 << 30;
+    while bit > x {
+        bit >>= 2;
     }
-    // Newton-Raphson converges quickly when seeded near 2^(bit_len/2).
-    let shift = (31 - n.leading_zeros()) / 2;
-    let mut x = 1u32 << shift;
-    let mut y = (x + n / x) >> 1;
-    while y < x {
-        x = y;
-        y = (x + n / x) >> 1;
+    while bit != 0 {
+        if x >= res + bit {
+            x -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
     }
-    x
+    res
 }
