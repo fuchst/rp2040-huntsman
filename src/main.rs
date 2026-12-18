@@ -407,18 +407,22 @@ impl UsbHandler for ProxyUsbHandler {
         if !enabled {
             PC_CONFIGURED.store(false, core::sync::atomic::Ordering::Release);
             PC_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+            USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
         }
     }
 
     fn reset(&mut self) {
         PC_CONFIGURED.store(false, core::sync::atomic::Ordering::Release);
         PC_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+        USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
     }
 
     fn configured(&mut self, configured: bool) {
         PC_CONFIGURED.store(configured, core::sync::atomic::Ordering::Release);
         if configured {
             PC_SUSPENDED.store(false, core::sync::atomic::Ordering::Release);
+        } else {
+            USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
         }
     }
 
@@ -426,6 +430,7 @@ impl UsbHandler for ProxyUsbHandler {
         PC_SUSPENDED.store(suspended, core::sync::atomic::Ordering::Release);
         if suspended {
             REMOTE_WAKEUP_SIGNAL.reset();
+            USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
         }
     }
 
