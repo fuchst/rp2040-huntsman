@@ -101,7 +101,7 @@ Connect to `/dev/ttyACM0` (Linux) or `COMx` (Windows) with e.g. `picocom /dev/tt
 | `base` | `0,45,0` | `0..=255` × 3 | `R,G,B` or `#RRGGBB` | Idle background color of all keys |
 | `flash` | `255,85,0` | `0..=255` × 3 | `R,G,B` or `#RRGGBB` | Immediate color on pressed key |
 | `ripple` | `110,35,0` | `0..=255` × 3 | `R,G,B` or `#RRGGBB` | Peak color of the expanding radial wave |
-| `flash_decay` | `955` | `500..=1020` | `N / 1024` per frame | Pressed-key brightness multiplier each frame (higher = slower fade) |
+| `flash_decay` | `989` | `500..=1020` | `N / 1024` per frame | Pressed-key brightness multiplier each frame (higher = slower fade) |
 | `ripple_decay` | `990` | `500..=1020` | `N / 1024` per frame | Wave intensity multiplier each frame (higher = travels farther) |
 | `ripple_speed` | `16` | `16..=1024` | `Q8` keys/frame (`N/256`) | Wave expansion speed (`16` = `0.0625` keys/frame = `3.75` keys/s at `60` FPS ref) |
 | `ripple_band` | `480` | `64..=2048` | `Q8` keys (`N/256`) | Wavefront half-width (`480` ≈ `1.88` keys wide on each side) |

@@ -88,7 +88,7 @@ impl Default for EffectConfig {
             base: [0, 45, 0],
             flash: [255, 85, 0],
             ripple: [110, 35, 0],
-            flash_decay: 955,
+            flash_decay: 989,
             ripple_decay: 990,
             ripple_speed: 16,
             ripple_band: 480,
