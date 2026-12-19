@@ -54,7 +54,10 @@ use embassy_rp::interrupt::typelevel::{
     Binding, Handler, PIO0_IRQ_0 as Pio0Irq0, USBCTRL_IRQ as UsbCtrlIrq,
 };
 use embassy_rp::multicore::{Stack, spawn_core1};
-use embassy_rp::peripherals::{PIO0, PIN_14, PIN_15, USB};
+use embassy_rp::peripherals::{
+    PIO0, PIN_0, PIN_1, PIN_2, PIN_3, PIN_4, PIN_5, PIN_6, PIN_7, PIN_8, PIN_9, PIN_10, PIN_11,
+    PIN_12, PIN_13, PIN_14, PIN_15, PIN_16, PIN_17, PIN_18, PIN_19, PIN_20, PIN_21, PIN_22, USB,
+};
 use embassy_rp::watchdog::Watchdog;
 use embassy_rp::{Peri, pio, usb};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
@@ -92,7 +95,9 @@ use rp_pio_usb_host::{
 use static_cell::StaticCell;
 use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
 
-use crate::config::{EffectConfig, LedMode, config_flash_offset};
+use crate::config::{
+    DEFAULT_PIN_DM, DEFAULT_PIN_DP, EffectConfig, LedMode, config_flash_offset, parse_usb_pins,
+};
 use crate::effect::ReactiveMatrix;
 use crate::hid_consumer::{
     CONSUMER_REPORT_DESC, ConsumerReportSpec, find_extra_hid_interfaces, parse_consumer_report_spec,
@@ -167,6 +172,10 @@ static WAKE_SET_CNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 static WAKE_ATTEMPTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static WAKE_OK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static WAKE_ERR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ACTIVE_PIN_DM: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(DEFAULT_PIN_DM);
+static ACTIVE_PIN_DP: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(DEFAULT_PIN_DP);
 /// Core 1 -> Core 0 usb_device_task: trigger USB remote wakeup on keypress while suspended.
 static REMOTE_WAKEUP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -362,21 +371,21 @@ fn update_diag(f: impl FnOnce(&mut HostDiag)) {
     HOST_DIAG.lock(|cell| f(&mut cell.borrow_mut()));
 }
 
-/// Read true electrical pad levels of GP15 (D+) and GP14 (D-) before PIO INOVER.
+/// Read true electrical pad levels of D+ and D- before PIO INOVER.
 #[inline]
-fn read_usb_pad_levels() -> (bool, bool) {
+fn read_usb_pad_levels(pin_dp: u8, pin_dm: u8) -> (bool, bool) {
     // RP2040 IO_BANK0 GPIO_STATUS registers sit at 0x4001_4000 + 8 * gpio; bit 17 is INFROMPAD.
     unsafe {
-        let dp = core::ptr::read_volatile((0x4001_4000u32 + 15 * 8) as *const u32);
-        let dm = core::ptr::read_volatile((0x4001_4000u32 + 14 * 8) as *const u32);
+        let dp = core::ptr::read_volatile((0x4001_4000u32 + (pin_dp as u32) * 8) as *const u32);
+        let dm = core::ptr::read_volatile((0x4001_4000u32 + (pin_dm as u32) * 8) as *const u32);
         ((dp & (1 << 17)) != 0, (dm & (1 << 17)) != 0)
     }
 }
 
-/// Set 8 mA drive strength and fast slew rate on GP14/GP15 for cleaner 12 Mbps edges over long cables.
-fn configure_usb_pad_drive() {
+/// Set 8 mA drive strength and fast slew rate on D-/D+ for cleaner 12 Mbps edges over long cables.
+fn configure_usb_pad_drive(pin_dp: u8, pin_dm: u8) {
     // RP2040 PADS_BANK0 GPIO(n) sits at 0x4001_c000 + 4 + 4 * n; DRIVE[5:4]=0b10 (8mA), SLEWFAST[0]=1.
-    for gpio in [14u32, 15u32] {
+    for gpio in [pin_dm as u32, pin_dp as u32] {
         let addr = (0x4001_c000u32 + 4 + 4 * gpio) as *mut u32;
         unsafe {
             let mut val = core::ptr::read_volatile(addr);
@@ -384,6 +393,32 @@ fn configure_usb_pad_drive() {
             core::ptr::write_volatile(addr, val);
         }
     }
+}
+
+struct UsbPinBank {
+    p0: Peri<'static, PIN_0>,
+    p1: Peri<'static, PIN_1>,
+    p2: Peri<'static, PIN_2>,
+    p3: Peri<'static, PIN_3>,
+    p4: Peri<'static, PIN_4>,
+    p5: Peri<'static, PIN_5>,
+    p6: Peri<'static, PIN_6>,
+    p7: Peri<'static, PIN_7>,
+    p8: Peri<'static, PIN_8>,
+    p9: Peri<'static, PIN_9>,
+    p10: Peri<'static, PIN_10>,
+    p11: Peri<'static, PIN_11>,
+    p12: Peri<'static, PIN_12>,
+    p13: Peri<'static, PIN_13>,
+    p14: Peri<'static, PIN_14>,
+    p15: Peri<'static, PIN_15>,
+    p16: Peri<'static, PIN_16>,
+    p17: Peri<'static, PIN_17>,
+    p18: Peri<'static, PIN_18>,
+    p19: Peri<'static, PIN_19>,
+    p20: Peri<'static, PIN_20>,
+    p21: Peri<'static, PIN_21>,
+    p22: Peri<'static, PIN_22>,
 }
 
 static mut CORE1_STACK: Stack<16384> = Stack::new();
@@ -538,17 +573,44 @@ fn main() -> ! {
     }
 
     let pio0 = p.PIO0;
-    let pin_dp = p.PIN_15;
-    let pin_dm = p.PIN_14;
+    let pin_dm = initial_config.pin_dm;
+    let pin_dp = initial_config.pin_dp;
+    ACTIVE_PIN_DM.store(pin_dm, core::sync::atomic::Ordering::Release);
+    ACTIVE_PIN_DP.store(pin_dp, core::sync::atomic::Ordering::Release);
+    let pin_bank = UsbPinBank {
+        p0: p.PIN_0,
+        p1: p.PIN_1,
+        p2: p.PIN_2,
+        p3: p.PIN_3,
+        p4: p.PIN_4,
+        p5: p.PIN_5,
+        p6: p.PIN_6,
+        p7: p.PIN_7,
+        p8: p.PIN_8,
+        p9: p.PIN_9,
+        p10: p.PIN_10,
+        p11: p.PIN_11,
+        p12: p.PIN_12,
+        p13: p.PIN_13,
+        p14: p.PIN_14,
+        p15: p.PIN_15,
+        p16: p.PIN_16,
+        p17: p.PIN_17,
+        p18: p.PIN_18,
+        p19: p.PIN_19,
+        p20: p.PIN_20,
+        p21: p.PIN_21,
+        p22: p.PIN_22,
+    };
 
-    // Launch Core 1 for bit-banged Full-Speed PIO-USB Host (GP15 = D+, GP14 = D-).
+    // Launch Core 1 for bit-banged Full-Speed PIO-USB Host on configured (D-, D+) pins.
     spawn_core1(
         p.CORE1,
         unsafe { &mut *addr_of_mut!(CORE1_STACK) },
         move || {
             let executor1 = EXECUTOR1.init(Executor::new());
             executor1.run(|spawner| {
-                core1_init(spawner, pio0, pin_dp, pin_dm);
+                core1_init(spawner, pio0, pin_bank, pin_dm, pin_dp);
             });
         },
     );
@@ -632,22 +694,79 @@ fn main() -> ! {
     })
 }
 
+fn init_pio_bus_for_pins(
+    pio0: Peri<'static, PIO0>,
+    pins: UsbPinBank,
+    pin_dm: u8,
+    pin_dp: u8,
+) -> PioBus<'static, PIO0> {
+    macro_rules! match_pin_pairs {
+        ($(($dm:expr, $dp:expr, $pdm:expr, $pdp:expr)),* $(,)?) => {
+            match (pin_dm, pin_dp) {
+                $(($dm, $dp) => PioBus::new(pio0, $pdp, $pdm, RamIrqs, Pulldown::External),)*
+                _ => PioBus::new(pio0, pins.p15, pins.p14, RamIrqs, Pulldown::External),
+            }
+        };
+    }
+    // Hardware has external 22-33 ohm series + 15k pulldown resistors;
+    // change to Pulldown::Internal only if testing without external pulldowns.
+    match_pin_pairs![
+        (0, 1, pins.p0, pins.p1),
+        (1, 0, pins.p1, pins.p0),
+        (1, 2, pins.p1, pins.p2),
+        (2, 1, pins.p2, pins.p1),
+        (2, 3, pins.p2, pins.p3),
+        (3, 2, pins.p3, pins.p2),
+        (3, 4, pins.p3, pins.p4),
+        (4, 3, pins.p4, pins.p3),
+        (4, 5, pins.p4, pins.p5),
+        (5, 4, pins.p5, pins.p4),
+        (5, 6, pins.p5, pins.p6),
+        (6, 5, pins.p6, pins.p5),
+        (6, 7, pins.p6, pins.p7),
+        (7, 6, pins.p7, pins.p6),
+        (7, 8, pins.p7, pins.p8),
+        (8, 7, pins.p8, pins.p7),
+        (8, 9, pins.p8, pins.p9),
+        (9, 8, pins.p9, pins.p8),
+        (9, 10, pins.p9, pins.p10),
+        (10, 9, pins.p10, pins.p9),
+        (10, 11, pins.p10, pins.p11),
+        (11, 10, pins.p11, pins.p10),
+        (11, 12, pins.p11, pins.p12),
+        (12, 11, pins.p12, pins.p11),
+        (12, 13, pins.p12, pins.p13),
+        (13, 12, pins.p13, pins.p12),
+        (13, 14, pins.p13, pins.p14),
+        (14, 13, pins.p14, pins.p13),
+        (14, 15, pins.p14, pins.p15),
+        (15, 14, pins.p15, pins.p14),
+        (15, 16, pins.p15, pins.p16),
+        (16, 15, pins.p16, pins.p15),
+        (16, 17, pins.p16, pins.p17),
+        (17, 16, pins.p17, pins.p16),
+        (17, 18, pins.p17, pins.p18),
+        (18, 17, pins.p18, pins.p17),
+        (18, 19, pins.p18, pins.p19),
+        (19, 18, pins.p19, pins.p18),
+        (19, 20, pins.p19, pins.p20),
+        (20, 19, pins.p20, pins.p19),
+        (20, 21, pins.p20, pins.p21),
+        (21, 20, pins.p21, pins.p20),
+        (21, 22, pins.p21, pins.p22),
+        (22, 21, pins.p22, pins.p21),
+    ]
+}
+
 fn core1_init(
     spawner: Spawner,
     pio0: Peri<'static, PIO0>,
-    dp: Peri<'static, PIN_15>,
-    dm: Peri<'static, PIN_14>,
+    pins: UsbPinBank,
+    pin_dm: u8,
+    pin_dp: u8,
 ) {
-    let bus = PIO_BUS.init(PioBus::new(
-        pio0,
-        dp,
-        dm,
-        RamIrqs,
-        // Hardware has external 22-33 ohm series + 15k pulldown resistors;
-        // change to Pulldown::Internal only if testing without external pulldowns.
-        Pulldown::External,
-    ));
-    configure_usb_pad_drive();
+    let bus = PIO_BUS.init(init_pio_bus_for_pins(pio0, pins, pin_dm, pin_dp));
+    configure_usb_pad_drive(pin_dp, pin_dm);
 
     let controller = bus.controller();
     let (bus_ctrl, bus_handle) = embassy_usb_host::bus(controller, &HOST_BUS_STATE);
@@ -891,8 +1010,9 @@ fn handle_cdc_command(
                 "  set <key> <val>     set parameter (or <key>=<val>)\r\n",
                 "  led <mode>          onboard LED: off | on | status\r\n",
                 "  rgb [on|off|toggle] keyboard LEDs (or tap Fn 3x to turn off)\r\n",
+                "  pins [<dm>,<dp>]    USB host D-,D+ GPIOs (0..=22, adj); saves & reboots\r\n",
                 "  save                persist settings to flash\r\n",
-                "  reset               load defaults (not saved)\r\n",
+                "  reset               load defaults (keeps pins; not saved)\r\n",
                 "  test                trigger center ripple\r\n",
                 "Keys:\r\n",
                 "  base|flash|ripple   R,G,B or #RRGGBB\r\n",
@@ -956,11 +1076,13 @@ fn handle_cdc_command(
 
     if line == "debug" {
         let diag = HOST_DIAG.lock(|cell| *cell.borrow());
-        let (dp_pad, dm_pad) = read_usb_pad_levels();
+        let pin_dm = ACTIVE_PIN_DM.load(core::sync::atomic::Ordering::Acquire);
+        let pin_dp = ACTIVE_PIN_DP.load(core::sync::atomic::Ordering::Acquire);
+        let (dp_pad, dm_pad) = read_usb_pad_levels(pin_dp, pin_dm);
         let line_hint = match (dp_pad, dm_pad) {
             (false, false) => "SE0 (no device, missing VBUS/GND, or open D+/D-)",
-            (true, false) => "FS J-state (D+ pulled high on GP15)",
-            (false, true) => "LS J / swapped D+/D- (GP14 high!)",
+            (true, false) => "FS J-state (D+ pulled high)",
+            (false, true) => "LS J / swapped D+/D- (D- high!)",
             (true, true) => "BOTH HIGH (check 15k pulldowns to GND)",
         };
         let speed_str = match diag.speed {
@@ -971,8 +1093,8 @@ fn handle_cdc_command(
         let _ = writeln!(out, "stage: {}", diag.stage.as_str());
         let _ = writeln!(
             out,
-            "pins: GP15(D+)={} GP14(D-)={} -> {}",
-            dp_pad as u8, dm_pad as u8, line_hint
+            "pins: GP{}(D+)={} GP{}(D-)={} -> {}",
+            pin_dp, dp_pad as u8, pin_dm, dm_pad as u8, line_hint
         );
         let _ = writeln!(
             out,
@@ -1099,10 +1221,53 @@ fn handle_cdc_command(
         return out;
     }
 
+    if line == "pins" {
+        let _ = writeln!(
+            out,
+            "pins={},{} (D-=GP{}, D+=GP{})",
+            live_cfg.pin_dm, live_cfg.pin_dp, live_cfg.pin_dm, live_cfg.pin_dp
+        );
+        return out;
+    }
+
+    if let Some(args) = line.strip_prefix("pins ") {
+        match parse_usb_pins(args) {
+            Ok((dm, dp)) => {
+                let prev = (live_cfg.pin_dm, live_cfg.pin_dp);
+                live_cfg.pin_dm = dm;
+                live_cfg.pin_dp = dp;
+                let res =
+                    flash.lock(|f| live_cfg.save_to_flash(&mut *f.borrow_mut(), config_offset));
+                match res {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            out,
+                            "OK: pins={},{} (D-=GP{}, D+=GP{}) saved, rebooting...",
+                            dm, dp, dm, dp
+                        );
+                        DFU_RESET_SIGNAL.signal(());
+                    }
+                    Err(e) => {
+                        live_cfg.pin_dm = prev.0;
+                        live_cfg.pin_dp = prev.1;
+                        let _ = writeln!(out, "ERR: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR: {}", e);
+            }
+        }
+        return out;
+    }
+
     if line == "reset" {
+        let (pin_dm, pin_dp) = (live_cfg.pin_dm, live_cfg.pin_dp);
         *live_cfg = EffectConfig::default();
+        live_cfg.pin_dm = pin_dm;
+        live_cfg.pin_dp = pin_dp;
         CONFIG_SIGNAL.signal(*live_cfg);
-        let _ = writeln!(out, "OK: defaults loaded (run 'save' to persist)");
+        let _ = writeln!(out, "OK: defaults loaded, pins kept (run 'save' to persist)");
         return out;
     }
 
@@ -1310,7 +1475,9 @@ async fn pio_usb_host_task(
         let mut enum_res = None;
         for attempt in 0..8u8 {
             if attempt > 0 {
-                let (dp_pad, dm_pad) = read_usb_pad_levels();
+                let pin_dm = ACTIVE_PIN_DM.load(core::sync::atomic::Ordering::Acquire);
+                let pin_dp = ACTIVE_PIN_DP.load(core::sync::atomic::Ordering::Acquire);
+                let (dp_pad, dm_pad) = read_usb_pad_levels(pin_dp, pin_dm);
                 if dp_pad == dm_pad {
                     break;
                 }

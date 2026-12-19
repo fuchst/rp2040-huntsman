@@ -57,6 +57,10 @@ impl LedMode {
     }
 }
 
+pub const DEFAULT_PIN_DM: u8 = 14;
+pub const DEFAULT_PIN_DP: u8 = 15;
+pub const USB_PIN_MAX: u8 = 22;
+
 /// Tunable RGB & physics parameters for `ReactiveMatrix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, defmt::Format)]
 pub struct EffectConfig {
@@ -80,6 +84,10 @@ pub struct EffectConfig {
     pub led: LedMode,
     /// Ripple wavefront falloff curve (`smooth`, `linear`, or `gamma`).
     pub ripple_falloff: RippleFalloff,
+    /// PIO-USB host D- GPIO number (`0..=22`, adjacent to `pin_dp`).
+    pub pin_dm: u8,
+    /// PIO-USB host D+ GPIO number (`0..=22`, adjacent to `pin_dm`).
+    pub pin_dp: u8,
 }
 
 impl Default for EffectConfig {
@@ -95,6 +103,8 @@ impl Default for EffectConfig {
             fps: 10,
             led: LedMode::Status,
             ripple_falloff: RippleFalloff::Smooth,
+            pin_dm: DEFAULT_PIN_DM,
+            pin_dp: DEFAULT_PIN_DP,
         }
     }
 }
@@ -117,6 +127,7 @@ impl EffectConfig {
         if !(FPS_MIN..=FPS_MAX).contains(&self.fps) {
             return Err("fps must be 10..=120");
         }
+        validate_usb_pins(self.pin_dm, self.pin_dp)?;
         Ok(())
     }
 
@@ -249,6 +260,11 @@ impl EffectConfig {
             out,
             "ripple_falloff={} (smooth|linear|gamma)",
             self.ripple_falloff.as_str()
+        )?;
+        writeln!(
+            out,
+            "pins={},{} (D-=GP{}, D+=GP{}; adjacent 0..={})",
+            self.pin_dm, self.pin_dp, self.pin_dm, self.pin_dp, USB_PIN_MAX
         )
     }
 
@@ -267,6 +283,8 @@ impl EffectConfig {
         buf[22] = self.fps;
         buf[23] = self.led as u8;
         buf[24] = self.ripple_falloff as u8;
+        buf[25] = self.pin_dp;
+        buf[26] = self.pin_dm;
 
         let crc = fnv1a_32(&buf[..252]);
         buf[252..256].copy_from_slice(&crc.to_le_bytes());
@@ -296,6 +314,12 @@ impl EffectConfig {
             _ => return None,
         };
 
+        let (pin_dp, pin_dm) = if buf[25] == 0 && buf[26] == 0 {
+            (DEFAULT_PIN_DP, DEFAULT_PIN_DM)
+        } else {
+            (buf[25], buf[26])
+        };
+
         let cfg = Self {
             base: [buf[5], buf[6], buf[7]],
             flash: [buf[8], buf[9], buf[10]],
@@ -307,6 +331,8 @@ impl EffectConfig {
             fps: buf[22],
             led,
             ripple_falloff,
+            pin_dm,
+            pin_dp,
         };
         cfg.validate().ok()?;
         Some(cfg)
@@ -486,6 +512,29 @@ fn ms_to_decay(ms: u32, ln_ratio: f32) -> u16 {
     let y = -ln_ratio / frames;
     let raw = (exp_approx(y) * 1024.0 + 0.5) as i32;
     raw.clamp(FLASH_DECAY_MIN as i32, FLASH_DECAY_MAX as i32) as u16
+}
+
+pub fn validate_usb_pins(pin_dm: u8, pin_dp: u8) -> Result<(), &'static str> {
+    if pin_dm > USB_PIN_MAX || pin_dp > USB_PIN_MAX {
+        return Err("pins must be in 0..=22");
+    }
+    if pin_dm.abs_diff(pin_dp) != 1 {
+        return Err("pins must be adjacent (|dm - dp| == 1)");
+    }
+    Ok(())
+}
+
+pub fn parse_usb_pins(s: &str) -> Result<(u8, u8), &'static str> {
+    let mut parts = s.trim().split(',');
+    let dm_str = parts.next().ok_or("usage: pins <dm>,<dp>")?.trim();
+    let dp_str = parts.next().ok_or("usage: pins <dm>,<dp>")?.trim();
+    if parts.next().is_some() {
+        return Err("usage: pins <dm>,<dp>");
+    }
+    let dm = dm_str.parse::<u8>().map_err(|_| "pins must be in 0..=22")?;
+    let dp = dp_str.parse::<u8>().map_err(|_| "pins must be in 0..=22")?;
+    validate_usb_pins(dm, dp)?;
+    Ok((dm, dp))
 }
 
 fn parse_u8_range(s: &str, min: u8, max: u8, err: &'static str) -> Result<u8, &'static str> {
