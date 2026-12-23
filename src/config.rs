@@ -60,6 +60,7 @@ impl LedMode {
 pub const DEFAULT_PIN_DM: u8 = 14;
 pub const DEFAULT_PIN_DP: u8 = 15;
 pub const USB_PIN_MAX: u8 = 22;
+pub const LED_TIMER_MAX_SECS: u32 = 86_400; // 24 hours
 
 /// Tunable RGB & physics parameters for `ReactiveMatrix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, defmt::Format)]
@@ -88,6 +89,8 @@ pub struct EffectConfig {
     pub pin_dm: u8,
     /// PIO-USB host D+ GPIO number (`0..=22`, adjacent to `pin_dm`).
     pub pin_dp: u8,
+    /// Idle timeout in seconds before turning off keyboard LEDs (`0` = disabled).
+    pub led_timer_secs: u32,
 }
 
 impl Default for EffectConfig {
@@ -105,6 +108,7 @@ impl Default for EffectConfig {
             ripple_falloff: RippleFalloff::Smooth,
             pin_dm: DEFAULT_PIN_DM,
             pin_dp: DEFAULT_PIN_DP,
+            led_timer_secs: 0,
         }
     }
 }
@@ -128,6 +132,9 @@ impl EffectConfig {
             return Err("fps must be 10..=120");
         }
         validate_usb_pins(self.pin_dm, self.pin_dp)?;
+        if self.led_timer_secs > LED_TIMER_MAX_SECS {
+            return Err("led_timer must be 0..=24h (86400s)");
+        }
         Ok(())
     }
 
@@ -178,6 +185,9 @@ impl EffectConfig {
             }
             "led" => {
                 next.led = parse_led_mode(value)?;
+            }
+            "led_timer" => {
+                next.led_timer_secs = parse_duration_secs(value)?;
             }
             "ripple_falloff" => {
                 next.ripple_falloff = parse_ripple_falloff(value)?;
@@ -265,7 +275,10 @@ impl EffectConfig {
             out,
             "pins={},{} (D-=GP{}, D+=GP{}; adjacent 0..={})",
             self.pin_dm, self.pin_dp, self.pin_dm, self.pin_dp, USB_PIN_MAX
-        )
+        )?;
+        write!(out, "led_timer=")?;
+        write_duration_secs(out, self.led_timer_secs)?;
+        writeln!(out, " (0 disables; e.g. 300s, 5m, 1h; max 24h)")
     }
 
     /// Serialize to a 256-byte flash record with header and FNV-1a checksum.
@@ -285,6 +298,7 @@ impl EffectConfig {
         buf[24] = self.ripple_falloff as u8;
         buf[25] = self.pin_dp;
         buf[26] = self.pin_dm;
+        buf[27..31].copy_from_slice(&self.led_timer_secs.to_le_bytes());
 
         let crc = fnv1a_32(&buf[..252]);
         buf[252..256].copy_from_slice(&crc.to_le_bytes());
@@ -333,6 +347,7 @@ impl EffectConfig {
             ripple_falloff,
             pin_dm,
             pin_dp,
+            led_timer_secs: u32::from_le_bytes([buf[27], buf[28], buf[29], buf[30]]),
         };
         cfg.validate().ok()?;
         Some(cfg)
@@ -512,6 +527,42 @@ fn ms_to_decay(ms: u32, ln_ratio: f32) -> u16 {
     let y = -ln_ratio / frames;
     let raw = (exp_approx(y) * 1024.0 + 0.5) as i32;
     raw.clamp(FLASH_DECAY_MIN as i32, FLASH_DECAY_MAX as i32) as u16
+}
+
+pub fn parse_duration_secs(s: &str) -> Result<u32, &'static str> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("led_timer must be 0 or <n>[s|m|h] (max 24h)");
+    }
+    let (num_str, mult) = match s.as_bytes().last() {
+        Some(b's' | b'S') => (&s[..s.len() - 1], 1u32),
+        Some(b'm' | b'M') => (&s[..s.len() - 1], 60u32),
+        Some(b'h' | b'H') => (&s[..s.len() - 1], 3600u32),
+        _ => (s, 1u32),
+    };
+    let val = num_str
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "led_timer must be 0 or <n>[s|m|h] (max 24h)")?;
+    let secs = val
+        .checked_mul(mult)
+        .ok_or("led_timer must be 0..=24h (86400s)")?;
+    if secs > LED_TIMER_MAX_SECS {
+        return Err("led_timer must be 0..=24h (86400s)");
+    }
+    Ok(secs)
+}
+
+pub fn write_duration_secs<W: Write>(out: &mut W, secs: u32) -> core::fmt::Result {
+    if secs == 0 {
+        write!(out, "0")
+    } else if secs % 3600 == 0 {
+        write!(out, "{}h", secs / 3600)
+    } else if secs % 60 == 0 {
+        write!(out, "{}m", secs / 60)
+    } else {
+        write!(out, "{}s", secs)
+    }
 }
 
 pub fn validate_usb_pins(pin_dm: u8, pin_dp: u8) -> Result<(), &'static str> {

@@ -119,6 +119,7 @@ show                          # print all active effect parameters
 set <key> <val>               # or <key>=<val>; live-preview immediately (e.g. set ripple_speed 48)
 led [<off|on|status>]         # get or set onboard LED mode (also via 'set led <mode>')
 rgb [<on|off|toggle>]         # get or set keyboard RGB LEDs (or tap Fn 3x to turn off; next keypress wakes)
+led_timer [<0|Ns|Nm|Nh>]      # idle timeout to turn off keyboard LEDs (0 disables; max 24h; resets on input)
 text [<msg|stop>]             # scroll text right-to-left on 4x10 alpha block (or tap Fn 4x for WOLOLO)
 pins [<dm>,<dp>]              # get or set USB host D-,D+ GPIOs (0..=22, adjacent); saves & reboots immediately
 save                          # persist active settings to CONFIG flash (0x101E9000, survives DFU)

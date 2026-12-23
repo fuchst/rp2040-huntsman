@@ -98,6 +98,7 @@ use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
 
 use crate::config::{
     DEFAULT_PIN_DM, DEFAULT_PIN_DP, EffectConfig, LedMode, config_flash_offset, parse_usb_pins,
+    write_duration_secs,
 };
 use crate::effect::ReactiveMatrix;
 use crate::hid_consumer::{
@@ -172,6 +173,15 @@ static DFU_REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 static PC_CONFIGURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PC_SUSPENDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static USER_LEDS_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static LAST_ACTIVITY_SECS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+fn touch_activity() {
+    LAST_ACTIVITY_SECS.store(
+        Instant::now().as_secs() as u32,
+        core::sync::atomic::Ordering::Release,
+    );
+}
 static PC_WAKE_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static WAKE_SET_CNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static WAKE_ATTEMPTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -1015,6 +1025,7 @@ fn handle_cdc_command(
                 "  set <key> <val>     set parameter (or <key>=<val>)\r\n",
                 "  led <mode>          onboard LED: off | on | status\r\n",
                 "  rgb [on|off|toggle] keyboard LEDs (or tap Fn 3x to turn off)\r\n",
+                "  led_timer [<dur>]   auto-off idle timer (0, 300s, 5m, 1h; max 24h)\r\n",
                 "  text <msg|stop>     scroll text right-to-left (or tap Fn 4x for WOLOLO)\r\n",
                 "  pins [<dm>,<dp>]    USB host D-,D+ GPIOs (0..=22, adj); saves & reboots\r\n",
                 "  save                persist settings to flash\r\n",
@@ -1212,6 +1223,9 @@ fn handle_cdc_command(
         match next_off {
             Some(off) => {
                 USER_LEDS_OFF.store(off, core::sync::atomic::Ordering::Release);
+                if !off {
+                    touch_activity();
+                }
                 let _ = writeln!(out, "OK: rgb={}", if off { "off" } else { "on" });
             }
             None => {
@@ -1221,7 +1235,31 @@ fn handle_cdc_command(
         return out;
     }
 
+    if line == "led_timer" {
+        let _ = write!(out, "led_timer=");
+        let _ = write_duration_secs(&mut out, live_cfg.led_timer_secs);
+        let _ = writeln!(out);
+        return out;
+    }
+
+    if let Some(val) = line.strip_prefix("led_timer ") {
+        match live_cfg.set_key_value("led_timer", val) {
+            Ok(()) => {
+                touch_activity();
+                CONFIG_SIGNAL.signal(*live_cfg);
+                let _ = write!(out, "OK: led_timer=");
+                let _ = write_duration_secs(&mut out, live_cfg.led_timer_secs);
+                let _ = writeln!(out);
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR: {}", e);
+            }
+        }
+        return out;
+    }
+
     if line == "test" {
+        touch_activity();
         let _ = KEY_EVENT_CHANNEL.try_send((2, 7));
         let _ = writeln!(out, "OK: triggered ripple at (2,7)");
         return out;
@@ -1247,6 +1285,7 @@ fn handle_cdc_command(
             let _ = writeln!(out, "ERR: usage: text <msg|stop>");
         } else {
             let clamped = msg.len().min(MAX_TEXT_LEN);
+            touch_activity();
             USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
             MARQUEE_SIGNAL.signal(MarqueeRequest::from_bytes(
                 msg.as_bytes(),
@@ -1396,6 +1435,8 @@ async fn rgb_effect_task(
     let mut last_tick = Instant::now();
     let mut current_fps = initial_config.fps;
     let mut led_mode = initial_config.led;
+    let mut led_timer_secs = initial_config.led_timer_secs;
+    touch_activity();
     let mut prev_host_active = pc_host_active();
     let mut ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
     let mut frame_count: u32 = 0;
@@ -1409,6 +1450,10 @@ async fn rgb_effect_task(
         if let Some(new_cfg) = CONFIG_SIGNAL.try_take() {
             matrix.set_config(new_cfg);
             led_mode = new_cfg.led;
+            if new_cfg.led_timer_secs != led_timer_secs {
+                led_timer_secs = new_cfg.led_timer_secs;
+                touch_activity();
+            }
             if new_cfg.fps != current_fps {
                 current_fps = new_cfg.fps;
                 ticker = Ticker::every(Duration::from_micros(1_000_000 / current_fps as u64));
@@ -1420,7 +1465,7 @@ async fn rgb_effect_task(
         }
 
         let host_active = pc_host_active();
-        let user_off = USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire);
+        let mut user_off = USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire);
         if !host_active || !prev_host_active {
             while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
             for slot in HELD_KEY_MASK.iter() {
@@ -1428,10 +1473,20 @@ async fn rgb_effect_task(
             }
             matrix.clear();
             marquee.stop();
+            touch_activity();
         } else if user_off {
             while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
             matrix.clear();
             marquee.stop();
+        } else if led_timer_secs > 0 && !marquee.is_active() {
+            let now_secs = now.as_secs() as u32;
+            let last_secs = LAST_ACTIVITY_SECS.load(core::sync::atomic::Ordering::Acquire);
+            if now_secs.wrapping_sub(last_secs) >= led_timer_secs {
+                user_off = true;
+                USER_LEDS_OFF.store(true, core::sync::atomic::Ordering::Release);
+                while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
+                matrix.clear();
+            }
         }
         prev_host_active = host_active;
 
@@ -1751,6 +1806,7 @@ async fn pio_usb_host_task(
                         let key_pressed =
                             report_buf[0] != 0 || report_buf[2..8].iter().any(|&k| k > 0x03);
                         if key_pressed {
+                            touch_activity();
                             if fn_held {
                                 fn_combo_used = true;
                             }
@@ -1785,6 +1841,7 @@ async fn pio_usb_host_task(
                             update_diag(|d| d.media_in = d.media_in.wrapping_add(1));
                             let media_pressed = usage != [0, 0];
                             if media_pressed {
+                                touch_activity();
                                 if fn_held {
                                     fn_combo_used = true;
                                 }
@@ -1808,6 +1865,7 @@ async fn pio_usb_host_task(
                             let held = media_buf[1..n].iter().any(|&b| b != 0);
                             if held {
                                 if !fn_held {
+                                    touch_activity();
                                     fn_held = true;
                                     fn_combo_used = false;
                                     fn_pending_off_at = None;
