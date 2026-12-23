@@ -4,6 +4,7 @@
 mod config;
 mod effect;
 mod hid_consumer;
+mod marquee;
 mod ram_flash;
 mod razer_protocol;
 
@@ -102,6 +103,7 @@ use crate::effect::ReactiveMatrix;
 use crate::hid_consumer::{
     CONSUMER_REPORT_DESC, ConsumerReportSpec, find_extra_hid_interfaces, parse_consumer_report_spec,
 };
+use crate::marquee::{DEFAULT_STEP_MS, MAX_TEXT_LEN, Marquee, MarqueeRequest};
 use crate::ram_flash::RamFlash;
 use crate::razer_protocol::{
     MATRIX_COLS, MATRIX_ROWS, RAZER_VID, SET_REPORT_W_INDEX, build_custom_frame_row,
@@ -159,6 +161,9 @@ static RGB_FRAME_SIGNAL: Signal<CriticalSectionRawMutex, [[[u8; 3]; MATRIX_COLS]
 static LED_REPORT_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 /// Core 0 CDC-ACM serial -> Core 0 effect engine: validated runtime config updates.
 static CONFIG_SIGNAL: Signal<CriticalSectionRawMutex, EffectConfig> = Signal::new();
+/// Core 0 CDC / Core 1 Fn x4 -> Core 0 effect engine: right-to-left scrolling text marquee.
+static MARQUEE_SIGNAL: Signal<CriticalSectionRawMutex, MarqueeRequest> = Signal::new();
+static MARQUEE_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Core 0 DFU handler -> dfu_reset_task: defer soft reset until GetStatus reply completes.
 static DFU_RESET_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Core 0 dfu_reset_task -> hid_forward_task: flush an empty all-keys-released report before reset.
@@ -1010,6 +1015,7 @@ fn handle_cdc_command(
                 "  set <key> <val>     set parameter (or <key>=<val>)\r\n",
                 "  led <mode>          onboard LED: off | on | status\r\n",
                 "  rgb [on|off|toggle] keyboard LEDs (or tap Fn 3x to turn off)\r\n",
+                "  text <msg|stop>     scroll text right-to-left (or tap Fn 4x for WOLOLO)\r\n",
                 "  pins [<dm>,<dp>]    USB host D-,D+ GPIOs (0..=22, adj); saves & reboots\r\n",
                 "  save                persist settings to flash\r\n",
                 "  reset               load defaults (keeps pins; not saved)\r\n",
@@ -1221,6 +1227,38 @@ fn handle_cdc_command(
         return out;
     }
 
+    if line == "text" {
+        let active = MARQUEE_ACTIVE.load(core::sync::atomic::Ordering::Acquire);
+        let _ = writeln!(out, "text={}", if active { "active" } else { "idle" });
+        return out;
+    }
+
+    if let Some(msg) = line.strip_prefix("text ") {
+        let msg = msg.trim();
+        if msg == "stop" || msg == "clear" {
+            MARQUEE_SIGNAL.signal(MarqueeRequest::from_bytes(
+                &[],
+                live_cfg.flash,
+                [0, 0, 0],
+                DEFAULT_STEP_MS,
+            ));
+            let _ = writeln!(out, "OK: text stopped");
+        } else if msg.is_empty() {
+            let _ = writeln!(out, "ERR: usage: text <msg|stop>");
+        } else {
+            let clamped = msg.len().min(MAX_TEXT_LEN);
+            USER_LEDS_OFF.store(false, core::sync::atomic::Ordering::Release);
+            MARQUEE_SIGNAL.signal(MarqueeRequest::from_bytes(
+                msg.as_bytes(),
+                live_cfg.flash,
+                [0, 0, 0],
+                DEFAULT_STEP_MS,
+            ));
+            let _ = writeln!(out, "OK: scrolling {} chars", clamped);
+        }
+        return out;
+    }
+
     if line == "pins" {
         let _ = writeln!(
             out,
@@ -1354,6 +1392,8 @@ async fn rgb_effect_task(
     initial_config: EffectConfig,
 ) {
     let mut matrix = ReactiveMatrix::with_config(initial_config);
+    let mut marquee = Marquee::new();
+    let mut last_tick = Instant::now();
     let mut current_fps = initial_config.fps;
     let mut led_mode = initial_config.led;
     let mut prev_host_active = pc_host_active();
@@ -1362,6 +1402,9 @@ async fn rgb_effect_task(
 
     loop {
         ticker.next().await;
+        let now = Instant::now();
+        let dt_ms = now.duration_since(last_tick).as_millis() as u32;
+        last_tick = now;
 
         if let Some(new_cfg) = CONFIG_SIGNAL.try_take() {
             matrix.set_config(new_cfg);
@@ -1372,6 +1415,10 @@ async fn rgb_effect_task(
             }
         }
 
+        if let Some(req) = MARQUEE_SIGNAL.try_take() {
+            marquee.start(req);
+        }
+
         let host_active = pc_host_active();
         let user_off = USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire);
         if !host_active || !prev_host_active {
@@ -1380,9 +1427,11 @@ async fn rgb_effect_task(
                 slot.store(0, core::sync::atomic::Ordering::Relaxed);
             }
             matrix.clear();
+            marquee.stop();
         } else if user_off {
             while KEY_EVENT_CHANNEL.try_receive().is_ok() {}
             matrix.clear();
+            marquee.stop();
         }
         prev_host_active = host_active;
 
@@ -1394,7 +1443,14 @@ async fn rgb_effect_task(
         for r in 0..MATRIX_ROWS {
             held_mask[r] = HELD_KEY_MASK[r].load(core::sync::atomic::Ordering::Relaxed);
         }
-        let frame = *matrix.step(&held_mask);
+        let reactive_frame = *matrix.step(&held_mask);
+        let frame = if let Some(marquee_frame) = marquee.step(dt_ms) {
+            MARQUEE_ACTIVE.store(marquee.is_active(), core::sync::atomic::Ordering::Release);
+            marquee_frame
+        } else {
+            MARQUEE_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+            reactive_frame
+        };
         RGB_FRAME_SIGNAL.signal(frame);
 
         frame_count = frame_count.wrapping_add(1);
@@ -1622,6 +1678,8 @@ async fn pio_usb_host_task(
         let mut fn_combo_used = false;
         let mut fn_tap_count = 0u8;
         let mut fn_tap_deadline = Instant::now();
+        let mut fn_pending_off_at: Option<Instant> = None;
+        let mut wololo_blue = true;
         let mut fn_resume_at = Instant::now();
         let mut host_leds_off = false;
         let mut last_sent_frame: Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> = None;
@@ -1697,6 +1755,7 @@ async fn pio_usb_host_task(
                                 fn_combo_used = true;
                             }
                             fn_tap_count = 0;
+                            fn_pending_off_at = None;
                         }
                         if pc_host_active() {
                             if key_pressed
@@ -1730,6 +1789,7 @@ async fn pio_usb_host_task(
                                     fn_combo_used = true;
                                 }
                                 fn_tap_count = 0;
+                                fn_pending_off_at = None;
                             }
                             if pc_host_active() {
                                 if media_pressed
@@ -1750,6 +1810,7 @@ async fn pio_usb_host_task(
                                 if !fn_held {
                                     fn_held = true;
                                     fn_combo_used = false;
+                                    fn_pending_off_at = None;
                                     if pc_host_active()
                                         && USER_LEDS_OFF.load(core::sync::atomic::Ordering::Acquire)
                                     {
@@ -1773,10 +1834,24 @@ async fn pio_usb_host_task(
                                         fn_tap_count = fn_tap_count.saturating_add(1);
                                     }
                                     fn_tap_deadline = now + Duration::from_millis(1200);
-                                    if fn_tap_count >= 3 {
+                                    if fn_tap_count == 3 {
+                                        // Defer blanking briefly so a 4th tap triggers WOLOLO instead.
+                                        fn_pending_off_at = Some(now + Duration::from_millis(550));
+                                    } else if fn_tap_count >= 4 {
                                         fn_tap_count = 0;
-                                        USER_LEDS_OFF
-                                            .store(true, core::sync::atomic::Ordering::Release);
+                                        fn_pending_off_at = None;
+                                        let fg = if wololo_blue {
+                                            [0, 120, 255]
+                                        } else {
+                                            [255, 25, 0]
+                                        };
+                                        wololo_blue = !wololo_blue;
+                                        MARQUEE_SIGNAL.signal(MarqueeRequest::from_bytes(
+                                            b"WOLOLO",
+                                            fg,
+                                            [0, 0, 0],
+                                            DEFAULT_STEP_MS,
+                                        ));
                                     }
                                 }
                             }
@@ -1795,6 +1870,16 @@ async fn pio_usb_host_task(
                     media_pipe = None;
                 }
                 Either4::Third(frame) => {
+                    if let Some(deadline) = fn_pending_off_at {
+                        if Instant::now() >= deadline {
+                            fn_pending_off_at = None;
+                            fn_tap_count = 0;
+                            if pc_host_active() {
+                                USER_LEDS_OFF.store(true, core::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    }
+
                     // Detect a wedged/browned-out keyboard that still holds D+ high
                     // (zero ACK/NAK replies while NoReply climbs rapidly).
                     let w = wire_debug_snapshot();
