@@ -1297,35 +1297,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 
 [[package]]
-name = "rp2040-huntsman"
-version = "0.1.0"
-dependencies = [
- "cortex-m",
- "cortex-m-rt",
- "defmt",
- "defmt-rtt",
- "embassy-boot",
- "embassy-boot-rp",
- "embassy-embedded-hal",
- "embassy-executor",
- "embassy-futures",
- "embassy-rp",
- "embassy-sync",
- "embassy-time",
- "embassy-usb",
- "embassy-usb-dfu",
- "embassy-usb-driver",
- "embassy-usb-host",
- "embedded-storage",
- "embedded-storage-async",
- "panic-probe",
- "portable-atomic",
- "rp-pio-usb-host",
- "static_cell",
- "usbd-hid 0.9.0",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1400,6 +1371,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c92f344f63f950ee36cf4080050e4dce850839b9175da38f9d2ffb69b4dbb21"
 dependencies = [
  "crc-any",
+]
+
+[[package]]
+name = "rp2040-huntsman"
+version = "0.1.0"
+dependencies = [
+ "cortex-m",
+ "cortex-m-rt",
+ "defmt",
+ "defmt-rtt",
+ "embassy-boot",
+ "embassy-boot-rp",
+ "embassy-embedded-hal",
+ "embassy-executor",
+ "embassy-futures",
+ "embassy-rp",
+ "embassy-sync",
+ "embassy-time",
+ "embassy-usb",
+ "embassy-usb-dfu",
+ "embassy-usb-driver",
+ "embassy-usb-host",
+ "embedded-storage",
+ "embedded-storage-async",
+ "panic-probe",
+ "portable-atomic",
+ "rp-pio-usb-host",
+ "static_cell",
+ "usbd-hid 0.9.0",
 ]
 
 [[package]]
